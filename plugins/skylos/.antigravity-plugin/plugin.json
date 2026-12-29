@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "skylos",
   "displayName": "Skylos",
-  "version": "5.13.0",
+  "version": "5.14.0",
   "description": "Find dead code, security issues and exposed secrets. Check your edits and run the project's tests with the local Skylos CLI.",
   "logo": "assets/logo.png",
   "author": {

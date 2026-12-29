@@ -57,6 +57,65 @@
 * **clean:** keep decorators, the comments and blank lines above, and comments that end a function body when `--comment-out` replaces an unused function or import, so uncommenting the block restores the original code.
 * **clean:** stop leaving a trailing comma when the last name of an import without parentheses is removed or commented out. `from os import getcwd, sep` became invalid Python, and `import os, sys` failed to edit.
 
+## [5.14.0](https://github.com/duriantaco/skylos/compare/v5.13.0...v5.14.0) (2026-12-29)
+
+
+### Features
+
+* **cloud:** attach static PR evaluation receipts on branch and PR uploads ([#1415](https://github.com/duriantaco/skylos/issues/1415)) ([75ecc0c](https://github.com/duriantaco/skylos/commit/75ecc0c51673fb06833665850c0c762287112c70))
+* **config:** treat configured entrypoints as roots, add per-path rule overrides, and suggest config rules ([#1420](https://github.com/duriantaco/skylos/issues/1420)) ([d73b954](https://github.com/duriantaco/skylos/commit/d73b954b7d0a89d27cbb1d5c781612dd9a12d081))
+* **done:** inventory Go tests so deleted and skipped Go tests are checked ([#1392](https://github.com/duriantaco/skylos/issues/1392)) ([a4acef5](https://github.com/duriantaco/skylos/commit/a4acef549e3582c74e6c342eb73661c41b94bb07))
+* **done:** map Go and document changes and report Go test coverage ([#1409](https://github.com/duriantaco/skylos/issues/1409)) ([0f60d0e](https://github.com/duriantaco/skylos/commit/0f60d0e23023a4e023f15687aecbd117266d4df5))
+* **done:** notice skipped subtests and missing cases in Go tests ([#1396](https://github.com/duriantaco/skylos/issues/1396)) ([83e6f8c](https://github.com/duriantaco/skylos/commit/83e6f8ca74bfd9ed874ec6c3c88c461318474603))
+* **done:** recognize Go tests deleted together with their code ([#1395](https://github.com/duriantaco/skylos/issues/1395)) ([93290fa](https://github.com/duriantaco/skylos/commit/93290facc8c4855ba1bdf86b96e60b3907efa90a))
+* **done:** warn when Go test selection changes ([#1391](https://github.com/duriantaco/skylos/issues/1391)) ([#1439](https://github.com/duriantaco/skylos/issues/1439)) ([42107a1](https://github.com/duriantaco/skylos/commit/42107a1682e370847a19c5d164a79aa040d1aaad))
+* **terraform:** add AWS IAM, OIDC, EKS, ECS and GitHub Actions rules ([#1384](https://github.com/duriantaco/skylos/issues/1384)) ([5cc9922](https://github.com/duriantaco/skylos/commit/5cc99229e9c9e69146fe23172cd511e68a9aa4f0))
+
+
+### Bug Fixes
+
+* **cicd:** post PR review comment paths relative to the scanned repository ([#1432](https://github.com/duriantaco/skylos/issues/1432)) ([5ef08b5](https://github.com/duriantaco/skylos/commit/5ef08b5d475815f6f63312e0d38bf385f877acde))
+* **ci:** simplify PR summaries and show useful test results ([#1394](https://github.com/duriantaco/skylos/issues/1394)) ([0748d24](https://github.com/duriantaco/skylos/commit/0748d247e6a59cd997b982f47a4ac8b67e3e9974))
+* **cleanup:** support Python files with a leading UTF-8 BOM ([#1387](https://github.com/duriantaco/skylos/issues/1387)) ([d2ec0d1](https://github.com/duriantaco/skylos/commit/d2ec0d14c14b0024947cdac3a3aa246291ad6b66))
+* **cli:** explain concise exit 1 when display filters hide findings ([#1385](https://github.com/duriantaco/skylos/issues/1385)) ([1fa38b0](https://github.com/duriantaco/skylos/commit/1fa38b03733509eae1cbc63761455aa0b4ca3a2a))
+* **cloud:** skip os.fchmod where the platform does not have it ([#1425](https://github.com/duriantaco/skylos/issues/1425)) ([dc3c7c4](https://github.com/duriantaco/skylos/commit/dc3c7c4d612eb9415609434200291f9f03e39f57))
+* **deadcode:** catch more TS/JS dead code with fewer FPs ([#1389](https://github.com/duriantaco/skylos/issues/1389)) ([ddf1d97](https://github.com/duriantaco/skylos/commit/ddf1d97d78e33dade49e1cbdd37ad440b607d59d))
+* **deadcode:** credit imports read by a nested function written above them ([#1417](https://github.com/duriantaco/skylos/issues/1417)) ([9f1c979](https://github.com/duriantaco/skylos/commit/9f1c97901e65d752fd38f303fa8c35324daa79e8))
+* **deadcode:** detect Celery app entrypoints from worker launch commands ([#1429](https://github.com/duriantaco/skylos/issues/1429)) ([f2f07c5](https://github.com/duriantaco/skylos/commit/f2f07c51b327acee057f25b5f0b88ca203f54991))
+* **deadcode:** distinguish Python data keys from calls to module functions ([#1408](https://github.com/duriantaco/skylos/issues/1408)) ([8bf2383](https://github.com/duriantaco/skylos/commit/8bf238344c10e959b5e4441586d9bbeecdda9cf5))
+* **deadcode:** find unused Python imports and follow calls across files ([#1399](https://github.com/duriantaco/skylos/issues/1399)) ([f1badb1](https://github.com/duriantaco/skylos/commit/f1badb15e83db7d385407508f52d2da02e5ae43a))
+* **deadcode:** fix non-Python parse errors, local subclass overrides, and sphinx hooks  ([#1446](https://github.com/duriantaco/skylos/issues/1446)) ([abe9ac6](https://github.com/duriantaco/skylos/commit/abe9ac6da208b5d282c136c1db6295b139636b81))
+* **deadcode:** isolate Java grep verification and exact Sphinx role targets ([#1418](https://github.com/duriantaco/skylos/issues/1418)) ([0dd0801](https://github.com/duriantaco/skylos/commit/0dd0801e5506bb9420ec80e3858e4b1836210163))
+* **deadcode:** keep Django hooks on plain classes listed in MIDDLEWARE ([#1411](https://github.com/duriantaco/skylos/issues/1411)) ([ee1a530](https://github.com/duriantaco/skylos/commit/ee1a530513bf3cf074176e2c9b978705c5d70ab9))
+* **deadcode:** keep helpers called by registered DRF actions and external hooks alive ([#1431](https://github.com/duriantaco/skylos/issues/1431)) ([a27498f](https://github.com/duriantaco/skylos/commit/a27498ff5985d8c87c93ce0c254898ca933512e5))
+* **deadcode:** keep nested DRF serializer fields on inherited serializers ([#1416](https://github.com/duriantaco/skylos/issues/1416)) ([488d50e](https://github.com/duriantaco/skylos/commit/488d50e43b625f5f17f5adaa5b8788a9508b23d1))
+* **deadcode:** preserve Python factory calls in large python projects  ([#1430](https://github.com/duriantaco/skylos/issues/1430)) ([15847dc](https://github.com/duriantaco/skylos/commit/15847dc7c2bf20b862c1a54003a71edcf6531fc0))
+* **deadcode:** preserve Python method calls through untyped parameters ([#1433](https://github.com/duriantaco/skylos/issues/1433)) ([cc3f74b](https://github.com/duriantaco/skylos/commit/cc3f74b12da20ba766ca61713ec615b9d525e6b6))
+* **deadcode:** recover Python method calls after the dispatch limit ([#1438](https://github.com/duriantaco/skylos/issues/1438)) ([8cdb2f2](https://github.com/duriantaco/skylos/commit/8cdb2f28ca33c638a39d8d986371f9586b284c5a))
+* **deadcode:** stop flagging used fallback imports and conditional __all__ exports ([#1447](https://github.com/duriantaco/skylos/issues/1447)) ([09112bf](https://github.com/duriantaco/skylos/commit/09112bf6983e6c52ed63fe07e44273318aae4442))
+* **deadcode:** track method calls on newly constructed Python instances ([#1423](https://github.com/duriantaco/skylos/issues/1423)) ([c03fb48](https://github.com/duriantaco/skylos/commit/c03fb488adf81fccc6b9d16561f3d00fb44b500a))
+* **engine:** handle uppercase extensions, isolate local class scopes, and trace subprocess argv lists ([#1419](https://github.com/duriantaco/skylos/issues/1419)) ([aaa7981](https://github.com/duriantaco/skylos/commit/aaa7981a7773f439e691307f8f3ada4529b3176d))
+* **graph:** write graph JSON when a value holds a lone surrogate ([#1437](https://github.com/duriantaco/skylos/issues/1437)) ([389a939](https://github.com/duriantaco/skylos/commit/389a939006a79000a088817bddcec14cc58a9d93))
+* **init:** preserve pyproject.toml line endings ([#1397](https://github.com/duriantaco/skylos/issues/1397)) ([86e342a](https://github.com/duriantaco/skylos/commit/86e342a3d0bb8d36b5966dafc525b1d4b0e1018e))
+* **mcp:** keep the stdio server's stdin pipe away from children ([#1436](https://github.com/duriantaco/skylos/issues/1436)) ([2c85213](https://github.com/duriantaco/skylos/commit/2c85213f7f5c8aeacbce99c7f449a4a63aebda54))
+* **paths:** show unresolved CLI paths and support required provenance ([#1441](https://github.com/duriantaco/skylos/issues/1441)) ([a515b36](https://github.com/duriantaco/skylos/commit/a515b3661acdaa810a133bcbad5a31198a9bf5ac))
+* **security:** keep Windows source snapshots valid for unchanged files ([#1445](https://github.com/duriantaco/skylos/issues/1445)) ([0ec72a2](https://github.com/duriantaco/skylos/commit/0ec72a2b225cfcaebcdffc3c6a53e73abec1bcf5))
+* **typescript:** match tsconfig include and exclude patterns on Windows ([#1398](https://github.com/duriantaco/skylos/issues/1398)) ([5662395](https://github.com/duriantaco/skylos/commit/56623950a2cfe39f40921d4543a679d59c8341fc))
+* **whitelist:** preserve pyproject.toml line endings ([#1390](https://github.com/duriantaco/skylos/issues/1390)) ([9365211](https://github.com/duriantaco/skylos/commit/9365211b6aadd6c30d69a7ccf91d54bb228c34f8))
+
+
+### Performance Improvements
+
+* **scanner:** speed up config parsing, taint checks, and grep lookup ([#1427](https://github.com/duriantaco/skylos/issues/1427)) ([394650a](https://github.com/duriantaco/skylos/commit/394650aef2ef1b2e621575bc4c536b415076a4f3))
+* **scanner:** speed up dead-code and security scans ([#1422](https://github.com/duriantaco/skylos/issues/1422)) ([bb8b62a](https://github.com/duriantaco/skylos/commit/bb8b62aedca84683fcfe65baba004226166d307e))
+* **scanner:** speed up Python and TS scans ([#1442](https://github.com/duriantaco/skylos/issues/1442)) ([40b0a34](https://github.com/duriantaco/skylos/commit/40b0a34954a36a668d6ed0d5da89c5e1084c55ef))
+
+
+### Documentation
+
+* **readme:** lead with checking what coding agents changed ([#1421](https://github.com/duriantaco/skylos/issues/1421)) ([201888a](https://github.com/duriantaco/skylos/commit/201888aecfb9cf5732d92251ba80003ecedf2ddc))
+* **repo-map:** generate the HTML for Pages and local previews ([#1426](https://github.com/duriantaco/skylos/issues/1426)) ([6a82046](https://github.com/duriantaco/skylos/commit/6a820461940d070cfcefa2da6ab58bf60a36913e))
+
 ## [5.13.0](https://github.com/duriantaco/skylos/compare/v5.12.2...v5.13.0) (2026-12-18)
 
 
