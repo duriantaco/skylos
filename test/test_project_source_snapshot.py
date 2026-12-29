@@ -3,6 +3,8 @@
 import ast
 import os
 from pathlib import Path
+import sys
+import time
 
 import pytest
 
@@ -40,6 +42,62 @@ def test_snapshot_addition_exposes_a_new_reader_monkeypatch(tmp_path):
         and node.attr == "read_text"
         for node in ast.walk(after[patcher])
     )
+
+
+def test_source_changed_after_creation_still_gives_a_complete_snapshot(tmp_path):
+    path = _source(tmp_path, "module.py", "value = 1\n")
+    created = path.stat()
+    for _ in range(50):
+        path.write_text("value = 2\n")
+        os.utime(path, ns=(created.st_atime_ns, created.st_mtime_ns + 1_000_000_000))
+        if sys.platform != "win32" or sys.version_info[:2] != (3, 12):
+            break
+        with path.open("rb") as source:
+            if os.fstat(source.fileno()).st_ctime_ns != path.stat().st_ctime_ns:
+                break
+        time.sleep(0.01)
+    else:
+        pytest.fail("Windows 3.12 did not produce distinct path and handle ctimes")
+
+    trees, complete = project_source.project_source_snapshot(tmp_path)
+
+    assert complete
+    assert trees[path].body[0].value.value == 2
+
+
+def _needs_handle_for_recheck(path):
+    if sys.platform != "win32" or sys.version_info < (3, 12):
+        return False
+    from skylos.rules.danger import _windows_source_stamp
+
+    info = _windows_source_stamp._file_info(str(path))
+    return info is None or not (
+        info.VolumeSerialNumber and any(info.FileId128) and info.ChangeTime
+    )
+
+
+def test_unchanged_snapshot_avoids_unnecessary_opens(tmp_path, monkeypatch):
+    path = _source(tmp_path, "module.py", "value = 1\n")
+    opened = []
+    real_open = os.open
+
+    def record_open(name, *args, **kwargs):
+        if Path(name) == path:
+            opened.append(name)
+        return real_open(name, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", record_open)
+    with python_ast_cache_session():
+        trees, complete = project_source.project_source_snapshot(tmp_path)
+        assert complete and path in trees
+        assert opened
+        if sys.platform != "win32" or sys.version_info < (3, 12):
+            assert len(opened) == 1
+        opened.clear()
+        again, complete = project_source.project_source_snapshot(tmp_path)
+        assert complete and again is trees
+
+    assert len(opened) == (1 if _needs_handle_for_recheck(path) else 0)
 
 
 def test_same_size_rewrite_with_restored_mtime_invalidates_cached_ast(tmp_path):
