@@ -314,6 +314,12 @@ control. Local rich scans with findings end with a `Next: skylos cloud` block.
   after the verdict without changing it. MCP tool: `change_map` (no key, no
   limit). The GitHub workflow from `skylos cicd init` writes it to the Skylos
   Done job summary. Details: `docs/change-map.md`, flow: `docs/workflow.md`.
+- `skylos graveyard [PATH] [--out FILE] [--json]`: for functions and classes that
+  nothing in the repository names, the day each was introduced and the day its last
+  use went away, from first-parent Git history. Writes `graveyard.html` (`--json`
+  prints instead). Stricter than `skylos .`: code a framework, a built string, a
+  parent class or a comment may keep alive is left out. Changes no code. Needs a
+  full clone for dates. Exit 0 shown, 2 could not run.
 - `skylos graph [PATH] [--since REF] [--format text|json]`: builds
   `.skylos/graph/` (Python, TS/JS; Go/Java/Rust/PHP links matched by name as
   `name_edges`, never counted as callers): every function/method/class, call,

@@ -154,6 +154,17 @@ COMMANDS = [
         "group": "Core Analysis",
     },
     {
+        "name": "skylos graveyard [path] [--out FILE] [--json]",
+        "desc": "Draw a tombstone for unused code, with the day it was introduced and last used",
+        "details": [
+            "The dates come from your Git history, so it needs a full clone",
+            "It writes one page, graveyard.html, that you can open and share; it changes no code "
+            "and uploads nothing",
+            "Code that a framework, a string or a parent class might still reach gets no tombstone",
+        ],
+        "group": "Core Analysis",
+    },
+    {
         "name": "skylos graph [path] [--since REF]",
         "desc": "Map every function and class, what calls what, and what each one does in plain English",
         "details": [

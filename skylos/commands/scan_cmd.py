@@ -154,12 +154,27 @@ def _ci_workflow_exists(project_root) -> bool:
     return (project_root / ".github" / "workflows" / "skylos.yml").exists()
 
 
+GRAVEYARD_STEP = (
+    "skylos graveyard",
+    "See when your unused code was introduced and last used",
+)
+
+
+def _can_date_unused_code(result, project_root) -> bool:
+    from pathlib import Path
+
+    found = result.get("unused_functions") or result.get("unused_classes")
+    return bool(found) and (Path(project_root) / ".git").exists()
+
+
 def _print_local_next_steps(
-    console, project_root, *, first_fix=None, config_tip=None
+    console, project_root, *, first_fix=None, config_tip=None, dated_code=False
 ) -> None:
     from skylos.cloud.cloud_receipt import local_next_steps
 
     steps = local_next_steps(ci_configured=_ci_workflow_exists(project_root))
+    if dated_code:
+        steps.append(GRAVEYARD_STEP)
     width = max(len(command) for command, _ in steps)
     label = "Next:"
     console.print()
@@ -2846,7 +2861,11 @@ def _run_scan_command(
             if not _is_ci() and _nudges_enabled(project_root):
                 config_tip = terminal_config_tip(output_result, project_root)
             _print_local_next_steps(
-                console, project_root, first_fix=first_fix, config_tip=config_tip
+                console,
+                project_root,
+                first_fix=first_fix,
+                config_tip=config_tip,
+                dated_code=_can_date_unused_code(result, project_root),
             )
         elif not getattr(args, "diff", None) and changed_files is None:
             console.print()

@@ -62,6 +62,7 @@ A few commands have similar names. Keep these straight:
 | `skylos suite [directory]` | Builds one combined static, debt, defense, and provenance report for a repository. |
 | `skylos explain REPORT.json [--rule RULE] [--interactive]` | Steps through a saved JSON report's source-to-sink security trace without rescanning. |
 | `skylos graph [path] [--since REF]` | Maps functions, classes, call relationships, and plain-English descriptions (supports `open`, `areas`, `relevant`, `show`, `find`, `impact`, `changes`, `describe`, `pending`, `import`). |
+| `skylos graveyard [path] [--out FILE] [--json]` | Draws a tombstone for each function and class that nothing uses, with the day it was introduced and the day it was last used, taken from Git history. Writes one shareable page, `graveyard.html`. Changes no code and uploads nothing. |
 | `skylos secrets-history [PATH]` | Scans local Git commit history for current and previously removed credentials. |
 | `skylos sbom [path] [--format cyclonedx-json\|spdx-json] [-o FILE]` | Exports a CycloneDX 1.6 or SPDX 2.3 dependency SBOM, offline by default. |
 | `skylos review [path]` | Interactively mark a finding as false positive or temporarily accepted risk locally (`list`, `restore`). Ignored in CI. |

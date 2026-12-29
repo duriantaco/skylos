@@ -2514,6 +2514,12 @@ def _run_badge_command(argv):
     return run_badge_command(argv)
 
 
+def _run_graveyard_command(argv):
+    from skylos.commands.graveyard_cmd import run_graveyard_command
+
+    return run_graveyard_command(argv)
+
+
 def _run_whitelist_command(argv):
     from skylos.commands.whitelist_cmd import run_whitelist_command
 
