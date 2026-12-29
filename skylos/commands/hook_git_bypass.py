@@ -10,37 +10,44 @@ uses this module to block that. It recognises:
   as ``-anm``; ``-m``'s value ends the cluster, so ``-amn`` is a message);
 * ``git -c core.hooksPath=...``, ``--config-env=core.hooksPath=...`` and the
   ``GIT_CONFIG_COUNT``/``GIT_CONFIG_KEY_<n>`` and ``GIT_CONFIG_PARAMETERS``
-  environment forms;
+  environment forms, as well as Git 2.54+ config-based hook overrides
+  (``hook.<name>.enabled=false``, ``hook.<event>.enabled=false``,
+  ``hook.<name>.event=``, ``hook.<name>.command=...``) and
+  ``GIT_CONFIG_GLOBAL`` / ``GIT_CONFIG_NOSYSTEM`` / ``GIT_CONFIG_SYSTEM``
+  when hooks live in global or system config;
 * hook managers' skip switches in the command's environment: ``HUSKY=0``
-  and ``HUSKY_SKIP_HOOKS`` (husky), ``SKIP`` and
-  ``PRE_COMMIT_ALLOW_NO_CONFIG`` (pre-commit; ``SKIP`` is also overcommit's),
-  ``LEFTHOOK=0|false`` and ``LEFTHOOK_EXCLUDE`` (lefthook),
-  ``SKIP_SIMPLE_GIT_HOOKS`` (simple-git-hooks), ``OVERCOMMIT_DISABLE``.
-  A switch counts only when its manager is in use: its config file or folder
-  is at the top of the repository, the hooks directory is inside its folder
-  (``.husky``), or an installed hook script names it. A plain
-  ``.git/hooks/pre-commit`` never reads ``HUSKY``;
+  and ``HUSKY_SKIP_HOOKS`` (husky), ``SKIP``, ``PRE_COMMIT_ALLOW_NO_CONFIG``,
+  ``PREK_SKIP`` and ``PREK_ALLOW_NO_CONFIG`` (pre-commit / prek; ``SKIP`` is
+  also overcommit's), ``LEFTHOOK=0|false`` and ``LEFTHOOK_EXCLUDE``
+  (lefthook), ``SKIP_SIMPLE_GIT_HOOKS`` (simple-git-hooks),
+  ``OVERCOMMIT_DISABLE``. A switch counts only when its manager is in use:
+  its config file or folder is at the top of the repository, the hooks
+  directory is inside its folder (``.husky``), or an installed hook script
+  or config-based hook command names it. A plain ``.git/hooks/pre-commit``
+  never reads ``HUSKY``;
 * persistent changes: ``git config core.hooksPath <dir without the
-  hooks>``, ``git config --unset core.hooksPath``, and a git alias whose
-  value contains ``--no-verify``;
+  hooks>``, ``git config --unset core.hooksPath``, ``git config`` writes or
+  removals disabling active ``hook.<name>.*`` / ``hook.<event>.enabled``
+  entries, and a git alias whose value contains ``--no-verify``;
 * deleting or un-executable-ing a file in the active hooks directory.
 
-A bypass only counts when a hook it would skip is installed: in a repository
-without hooks ``--no-verify`` changes nothing and is allowed.
+A bypass only counts when a hook it would skip is installed (either as an
+executable file in the hooks directory or as a Git 2.54+ config-based hook):
+in a repository without hooks ``--no-verify`` changes nothing and is allowed.
 """
 
 from __future__ import annotations
 
 import os
 import re
+import shlex
 import stat
 import subprocess
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from skylos.commands.hook_shell_commands import SimpleCommand
-from skylos.core.git_safety import read_only_git_environment
 from skylos.core.safe_cache_io import read_text_no_symlink
 
 # Hooks that can stop each operation (the gates), and the subset that
@@ -88,8 +95,32 @@ _SUBCOMMAND_VALUE_OPTIONS = {
 }  # fmt: skip
 _NULL_PATHS = frozenset({"/dev/null", "nul", "nul:", ""})
 _REMOVERS = frozenset({"rm", "unlink", "mv", "shred", "trash"})
+_HOOK_PROPERTIES = frozenset({"event", "command", "enabled"})
+_HOOK_CONFIG_QUERY_REGEX = r"^(hook\.|core\.hookspath$)"
+_MAX_HOOK_CONFIG_OUTPUT = 256_000
+
+
+@dataclass(frozen=True)
+class ConfigHook:
+    name: str
+    events: tuple[str, ...]
+    command: str
+    # Event name -> scopes (e.g. "global", "system") whose suppression disables it.
+    event_scopes: dict[str, frozenset[str]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ConfigHooks:
+    by_event: dict[str, tuple[ConfigHook, ...]] = field(default_factory=dict)
+    by_name: dict[str, ConfigHook] = field(default_factory=dict)
+    disabled_events: frozenset[str] = frozenset()
+    hooks_path_scope: str | None = None
+
+
+_EMPTY_CONFIG_HOOKS = ConfigHooks()
 
 HooksLookup = Callable[[Path], "Path | None"]
+ConfigHooksLookup = Callable[[Path], "ConfigHooks | None"]
 
 
 @dataclass(frozen=True)
@@ -99,11 +130,28 @@ class HookBypass:
     hooks: tuple[str, ...]  # installed hooks it would skip
 
 
+@dataclass(frozen=True)
+class _ConfigOverride:
+    key: str
+    value: str | None  # None = implicit boolean true (-c key)
+    dynamic: bool = False
+
+
 def hook_bypasses(
-    commands: list[SimpleCommand], *, hooks_dir: HooksLookup | None = None
+    commands: list[SimpleCommand],
+    *,
+    hooks_dir: HooksLookup | None = None,
+    config_hooks: ConfigHooksLookup | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> list[HookBypass]:
     """Hook bypasses in ``commands`` that would skip an installed hook."""
-    active = _ActiveHooks(hooks_dir or git_hooks_dir)
+    if hooks_dir is not None:
+        dir_lookup = hooks_dir
+        cfg_lookup = config_hooks or (lambda _cwd: _EMPTY_CONFIG_HOOKS)
+    else:
+        dir_lookup = lambda cwd: git_hooks_dir(cwd, env=env)
+        cfg_lookup = config_hooks or (lambda cwd: git_config_hooks(cwd, env=env))
+    active = _ActiveHooks(dir_lookup, cfg_lookup)
     found: list[HookBypass] = []
     for simple in commands:
         program = simple.program.lower().removesuffix(".exe")
@@ -117,7 +165,7 @@ def hook_bypasses(
 @dataclass(frozen=True)
 class _Manager:
     files: tuple[str, ...]  # config files or folders at the repository top
-    words: tuple[str, ...]  # text an installed hook script of theirs contains
+    words: tuple[str, ...]  # text an installed hook script or command contains
     folder: str | None = None  # a hooks directory inside this folder is theirs
 
 
@@ -128,6 +176,10 @@ _MANAGERS = {
     "pre-commit": _Manager(
         (".pre-commit-config.yaml", ".pre-commit-config.yml"),
         ("pre-commit.com", "pre_commit"),
+    ),
+    "prek": _Manager(
+        ("prek.toml", ".pre-commit-config.yaml", ".pre-commit-config.yml"),
+        ("prek",),
     ),
     "overcommit": _Manager((".overcommit.yml",), ("overcommit",)),
     "lefthook": _Manager(
@@ -151,8 +203,10 @@ _MANAGERS = {
 _SWITCH_MANAGERS = {
     "HUSKY": ("husky",),
     "HUSKY_SKIP_HOOKS": ("husky",),
-    "SKIP": ("pre-commit", "overcommit"),
-    "PRE_COMMIT_ALLOW_NO_CONFIG": ("pre-commit",),
+    "SKIP": ("pre-commit", "overcommit", "prek"),
+    "PRE_COMMIT_ALLOW_NO_CONFIG": ("pre-commit", "prek"),
+    "PREK_SKIP": ("prek",),
+    "PREK_ALLOW_NO_CONFIG": ("prek",),
     "LEFTHOOK": ("lefthook",),
     "LEFTHOOK_EXCLUDE": ("lefthook",),
     "SKIP_SIMPLE_GIT_HOOKS": ("simple-git-hooks",),
@@ -162,11 +216,13 @@ _SMALL_FILE_BYTES = 1_000_000
 
 
 class _ActiveHooks:
-    """Installed hooks per working directory (one git call per directory)."""
+    """Installed hooks per working directory (cached per directory)."""
 
-    def __init__(self, lookup: HooksLookup):
+    def __init__(self, lookup: HooksLookup, config_lookup: ConfigHooksLookup):
         self.lookup = lookup
+        self.config_lookup = config_lookup
         self.cache: dict[Path, Path | None] = {}
+        self.config_cache: dict[Path, ConfigHooks | None] = {}
         self.manager_cache: dict[Path, frozenset[str] | None] = {}
 
     def directory(self, cwd: Path) -> Path | None:
@@ -174,45 +230,145 @@ class _ActiveHooks:
             self.cache[cwd] = self.lookup(cwd)
         return self.cache[cwd]
 
+    def config(self, cwd: Path) -> ConfigHooks | None:
+        if cwd not in self.config_cache:
+            self.config_cache[cwd] = self.config_lookup(cwd)
+        return self.config_cache[cwd]
+
     def managers(self, cwd: Path) -> frozenset[str] | None:
         """Hook managers in use in ``cwd``'s repository; None when the hooks
-        directory or an installed hook cannot be read (then every manager is
-        assumed)."""
+        directory, config hooks, or an installed hook cannot be read (then
+        every manager is assumed)."""
         if cwd not in self.manager_cache:
             directory = self.directory(cwd)
+            configured = self.config(cwd)
             self.manager_cache[cwd] = (
-                None if directory is None else _managers_in_use(cwd, directory)
+                None
+                if directory is None or configured is None
+                else _managers_in_use(cwd, directory, configured)
             )
         return self.manager_cache[cwd]
 
-    def __call__(self, cwd: Path, names: tuple[str, ...]) -> tuple[str, ...]:
+    def hookdir(self, cwd: Path, names: tuple[str, ...]) -> tuple[str, ...]:
+        """Executable file-based hooks in the hooks directory."""
         directory = self.directory(cwd)
         if directory is None:
+            return names
+        configured = self.config(cwd)
+        disabled = configured.disabled_events if configured is not None else frozenset()
+        return tuple(
+            name
+            for name in names
+            if name not in disabled and _hook_active(directory, name)
+        )
+
+    def configured(self, cwd: Path, names: tuple[str, ...]) -> tuple[str, ...]:
+        """Active Git 2.54+ config-based hooks for ``names``."""
+        configured = self.config(cwd)
+        if configured is None:
+            return names
+        return tuple(name for name in names if configured.by_event.get(name))
+
+    def config_hook(self, cwd: Path, hook_name: str) -> ConfigHook | None:
+        configured = self.config(cwd)
+        if configured is None:
+            return None
+        return configured.by_name.get(hook_name)
+
+    def scope_hooks(
+        self, cwd: Path, scope: str, names: tuple[str, ...]
+    ) -> tuple[str, ...]:
+        """Hooks in ``names`` that stop running if ``scope`` config is dropped."""
+        configured = self.config(cwd)
+        if configured is None:
+            return ()
+        hits: list[str] = []
+        hookdir_hits = (
+            self.hookdir(cwd, names) if configured.hooks_path_scope == scope else ()
+        )
+        for name in names:
+            if name in hookdir_hits:
+                hits.append(name)
+                continue
+            hooks = configured.by_event.get(name, ())
+            if any(scope in h.event_scopes.get(name, frozenset()) for h in hooks):
+                hits.append(name)
+        return tuple(hits)
+
+    def __call__(self, cwd: Path, names: tuple[str, ...]) -> tuple[str, ...]:
+        directory = self.directory(cwd)
+        configured = self.config(cwd)
+        if directory is None or configured is None:
             return names  # unknown: assume the hooks are there
-        return tuple(name for name in names if _hook_active(directory, name))
+        disabled = configured.disabled_events
+        return tuple(
+            name
+            for name in names
+            if name not in disabled
+            and (_hook_active(directory, name) or bool(configured.by_event.get(name)))
+        )
 
 
-def git_hooks_dir(cwd: Path) -> Path | None:
-    """The directory git runs hooks from in ``cwd`` (core.hooksPath aware).
+def _git_query_environment(environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Environment for read-only hook discovery in the user's own session.
 
-    None when git cannot tell (not a repository, git missing)."""
+    Strips ambient ``GIT_*`` variables so they cannot hijack ``GIT_DIR`` or
+    inject config, while keeping ``HOME``/``XDG_CONFIG_HOME`` and default
+    global/system Git config resolution intact so global/system hooks are
+    discovered."""
+    source = os.environ if environ is None else environ
+    env = {key: value for key, value in source.items() if not key.startswith("GIT_")}
+    if "PATH" not in env and "PATH" in os.environ:
+        env["PATH"] = os.environ["PATH"]
+    env.update(
+        {
+            "GIT_NO_LAZY_FETCH": "1",
+            "GIT_OPTIONAL_LOCKS": "0",
+            "GIT_PAGER": "cat",
+            "GIT_TERMINAL_PROMPT": "0",
+        }
+    )
+    return env
+
+
+def _run_hook_query_git(
+    cwd: Path, args: list[str], *, env: Mapping[str, str] | None = None
+) -> subprocess.CompletedProcess[str] | None:
     try:
-        # This resolves where Git WOULD run hooks, so core.hooksPath must stay
-        # as the repository configures it (the read-only override would force
-        # /dev/null). ``rev-parse --git-path`` runs no hooks or filters itself;
-        # the ambient-environment attack surface is closed by the env guard.
-        proc = subprocess.run(
-            ["git", "rev-parse", "--git-path", "hooks"],
+        return subprocess.run(
+            [
+                "git",
+                "--no-pager",
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                *args,
+            ],
             cwd=str(cwd),
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
+            errors="replace",
             timeout=3,
             check=False,
-            env=read_only_git_environment(),
+            env=_git_query_environment(env),
         )
     except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def git_hooks_dir(
+    cwd: Path, *, env: Mapping[str, str] | None = None
+) -> Path | None:
+    """The directory git runs hooks from in ``cwd`` (core.hooksPath aware).
+
+    None when git cannot tell (not a repository, git missing)."""
+    # Resolves where Git WOULD run hooks, so core.hooksPath stays as configured.
+    # ``rev-parse --git-path`` runs no hooks or filters; ambient GIT_* vars are
+    # stripped by ``_git_query_environment``.
+    proc = _run_hook_query_git(cwd, ["rev-parse", "--git-path", "hooks"], env=env)
+    if proc is None:
         return None
     out = proc.stdout.strip()
     if proc.returncode != 0 or not out:
@@ -221,77 +377,492 @@ def git_hooks_dir(cwd: Path) -> Path | None:
     return path if path.is_absolute() else cwd / path
 
 
+def git_config_hooks(
+    cwd: Path, *, env: Mapping[str, str] | None = None
+) -> ConfigHooks | None:
+    """Git 2.54+ config-based hooks active in ``cwd`` across all config scopes.
+
+    Returns ``None`` when git cannot be queried safely."""
+    proc = _run_hook_query_git(
+        cwd,
+        [
+            "config",
+            "--includes",
+            "--null",
+            "--show-scope",
+            "--get-regexp",
+            _HOOK_CONFIG_QUERY_REGEX,
+        ],
+        env=env,
+    )
+    if proc is None:
+        return None
+    if proc.returncode == 1:
+        return _EMPTY_CONFIG_HOOKS
+    if proc.returncode != 0:
+        return None
+    if len(proc.stdout.encode("utf-8")) > _MAX_HOOK_CONFIG_OUTPUT:
+        return None
+    return _parse_config_hooks_output(proc.stdout)
+
+
+def _git_bool(value: str | None) -> bool | None:
+    """Parse a Git boolean config value; None when the value is unrecognised."""
+    if value is None:
+        return True  # bare key with no '=' is true in Git config
+    lowered = value.strip().lower()
+    if lowered in {"true", "yes", "on", "1"}:
+        return True
+    if lowered in {"false", "no", "off", "0", ""}:
+        return False
+    try:
+        return int(lowered, 0) != 0
+    except ValueError:
+        return None
+
+
+def _parse_hook_config_key(key: str) -> tuple[str, str] | None:
+    """Parse ``hook.<friendly-name>.<prop>`` preserving subsection case."""
+    cleaned = key.strip()
+    if len(cleaned) <= 5 or cleaned[:5].lower() != "hook.":
+        return None
+    name, dot, prop = cleaned[5:].rpartition(".")
+    prop_lower = prop.lower()
+    if not dot or not name or prop_lower not in _HOOK_PROPERTIES:
+        return None
+    return name, prop_lower
+
+
+@dataclass
+class _HookAccumulator:
+    events: dict[str, set[str]] = field(default_factory=dict)
+    command: str = ""
+    command_scope: str = ""
+    enabled: bool = True
+
+
+def _apply_hook_config_entry(
+    scope: str,
+    key: str,
+    value: str | None,
+    hooks: dict[str, _HookAccumulator],
+    event_enabled: dict[str, bool],
+) -> None:
+    parsed = _parse_hook_config_key(key)
+    if parsed is None:
+        return
+    name, prop = parsed
+    if prop == "enabled":
+        flag = _git_bool(value)
+        effective = True if flag is None else flag
+        hooks.setdefault(name, _HookAccumulator()).enabled = effective
+        if name in ALL_GATE_HOOKS:
+            event_enabled[name] = effective
+        return
+    acc = hooks.setdefault(name, _HookAccumulator())
+    text = value or ""
+    if prop == "command":
+        acc.command = text
+        acc.command_scope = scope
+    elif prop == "event":
+        if not text:
+            acc.events.clear()
+        else:
+            acc.events.setdefault(text, set()).add(scope)
+
+
+def _build_one_config_hook(
+    name: str, acc: _HookAccumulator, disabled_events: frozenset[str]
+) -> ConfigHook | None:
+    if not acc.enabled or not acc.command.strip():
+        return None
+    active_events = tuple(ev for ev in acc.events if ev not in disabled_events)
+    if not active_events:
+        return None
+    dep_scopes = {
+        ev: _event_dependent_scopes(acc.command_scope, acc.events[ev])
+        for ev in active_events
+    }
+    return ConfigHook(
+        name=name, events=active_events, command=acc.command, event_scopes=dep_scopes
+    )
+
+
+def _event_dependent_scopes(command_scope: str, ev_scopes: set[str]) -> frozenset[str]:
+    scopes = set()
+    if command_scope:
+        scopes.add(command_scope)
+    if len(ev_scopes) == 1:
+        scopes.update(ev_scopes)
+    return frozenset(scopes)
+
+
+def _build_config_hooks(
+    hooks: dict[str, _HookAccumulator],
+    event_enabled: dict[str, bool],
+    hooks_path_scope: str | None,
+) -> ConfigHooks:
+    disabled_events = frozenset(ev for ev, on in event_enabled.items() if not on)
+    by_event_lists: dict[str, list[ConfigHook]] = {}
+    by_name: dict[str, ConfigHook] = {}
+    for name, acc in hooks.items():
+        config_hook = _build_one_config_hook(name, acc, disabled_events)
+        if config_hook is None:
+            continue
+        by_name[name] = config_hook
+        for ev in config_hook.events:
+            by_event_lists.setdefault(ev, []).append(config_hook)
+    return ConfigHooks(
+        by_event={ev: tuple(items) for ev, items in by_event_lists.items()},
+        by_name=by_name,
+        disabled_events=disabled_events,
+        hooks_path_scope=hooks_path_scope,
+    )
+
+
+def _parse_config_hooks_output(raw: str) -> ConfigHooks:
+    parts = raw.split("\0")
+    hooks: dict[str, _HookAccumulator] = {}
+    event_enabled: dict[str, bool] = {}
+    hooks_path_scope: str | None = None
+    index = 0
+    while index + 1 < len(parts):
+        scope = parts[index].strip().lower()
+        entry = parts[index + 1]
+        index += 2
+        if not entry:
+            continue
+        key, has_sep, value = entry.partition("\n")
+        val = value if has_sep else None
+        if key.strip().lower() == _HOOKS_PATH_KEY:
+            hooks_path_scope = scope if (val or "").strip() else None
+            continue
+        _apply_hook_config_entry(scope, key, val, hooks, event_enabled)
+    return _build_config_hooks(hooks, event_enabled, hooks_path_scope)
+
+
 # -- git ------------------------------------------------------------------
 
 
-def _git_bypasses(simple: SimpleCommand, active) -> list[HookBypass]:
-    args = simple.args
-    cwd = simple.cwd
-    hooks_path_override: str | None = None
-    index = 0
-    while index < len(args):
-        arg = args[index]
-        if not arg.startswith("-"):
-            break
-        name, has_value, attached = arg.partition("=")
-        value = attached if has_value else None
-        if name in _GIT_VALUE_OPTIONS and not has_value and index + 1 < len(args):
-            value = args[index + 1]
-            index += 1
-        if name == "-C" and value:
-            path = Path(value).expanduser()
-            cwd = path if path.is_absolute() else cwd / path
-        elif name == "-c" and value:
-            key, _, setting = value.partition("=")
-            if key.strip().lower() == _HOOKS_PATH_KEY:
-                hooks_path_override = setting
-        elif name == "--config-env" and value:
-            key = value.split("=", 1)[0]
-            if key.strip().lower() == _HOOKS_PATH_KEY:
-                hooks_path_override = "$" + value.split("=", 1)[-1]
-        index += 1
-    if index >= len(args):
-        return []
-    sub = args[index].lower()
-    rest = args[index + 1 :]
-    env_override = _env_hooks_path(simple.env)
-    if hooks_path_override is None and env_override is not None:
-        hooks_path_override = env_override
+def _resolve_cwd_change(cwd: Path, target: str) -> Path:
+    path = Path(target).expanduser()
+    return path if path.is_absolute() else cwd / path
 
+
+def _append_config_env_override(
+    value: str, env: dict[str, str], overrides: list[_ConfigOverride]
+) -> None:
+    key, has_var, var = value.partition("=")
+    if has_var and var in env:
+        overrides.append(_ConfigOverride(key.strip(), env[var]))
+    else:
+        overrides.append(_ConfigOverride(key.strip(), "$" + var, dynamic=True))
+
+
+def _apply_git_cli_option(
+    name: str,
+    value: str | None,
+    cwd: Path,
+    env: dict[str, str],
+    overrides: list[_ConfigOverride],
+) -> Path:
+    if not value:
+        return cwd
+    if name == "-C":
+        return _resolve_cwd_change(cwd, value)
+    if name == "-c":
+        _append_cli_c_override(value, overrides)
+    elif name == "--config-env":
+        _append_config_env_override(value, env, overrides)
+    return cwd
+
+
+def _consume_git_cli_option(
+    args: list[str],
+    index: int,
+    cwd: Path,
+    env: dict[str, str],
+    overrides: list[_ConfigOverride],
+) -> tuple[int, Path]:
+    arg = args[index]
+    if not arg.startswith("--") and len(arg) > 2:
+        if arg.startswith("-c"):
+            _append_cli_c_override(arg[2:], overrides)
+            return index + 1, cwd
+        if arg.startswith("-C"):
+            return index + 1, _resolve_cwd_change(cwd, arg[2:])
+    name, has_value, attached = arg.partition("=")
+    value = attached if has_value else None
+    next_index = index + 1
+    if name in _GIT_VALUE_OPTIONS and not has_value and next_index < len(args):
+        value = args[next_index]
+        next_index += 1
+    return next_index, _apply_git_cli_option(name, value, cwd, env, overrides)
+
+
+def _parse_git_cli_prefix(
+    args: list[str], cwd: Path, env: dict[str, str]
+) -> tuple[int, Path, list[_ConfigOverride]]:
+    overrides: list[_ConfigOverride] = []
+    index = 0
+    while index < len(args) and args[index].startswith("-"):
+        index, cwd = _consume_git_cli_option(args, index, cwd, env, overrides)
+    return index, cwd, overrides
+
+
+def _append_cli_c_override(raw: str, overrides: list[_ConfigOverride]) -> None:
+    key, has_eq, setting = raw.partition("=")
+    overrides.append(_ConfigOverride(key.strip(), setting if has_eq else None))
+
+
+def _hooks_path_override_bypasses(
+    overrides: list[_ConfigOverride], sub: str, cwd: Path, active: _ActiveHooks
+) -> list[HookBypass]:
+    hooks_path_override = _last_hooks_path_override(overrides)
+    if hooks_path_override is None or _keeps_hooks(hooks_path_override, cwd, active):
+        return []
+    skipped = active.hookdir(cwd, GATE_HOOKS[sub])
+    if not skipped:
+        return []
+    shown = hooks_path_override or "(empty)"
+    return [HookBypass(f"core.hooksPath={shown}", sub, skipped)]
+
+
+def _env_switch_bypasses(
+    env: dict[str, str], sub: str, cwd: Path, active: _ActiveHooks
+) -> list[HookBypass]:
+    switches = _env_switches(env)
+    if not switches:
+        return []
+    skipped = active(cwd, GATE_HOOKS[sub])
+    if not skipped:
+        return []
+    in_use = active.managers(cwd)
+    return [
+        HookBypass(how, sub, skipped)
+        for how, variable in switches
+        if in_use is None or in_use.intersection(_SWITCH_MANAGERS[variable])
+    ]
+
+
+def _git_bypasses(simple: SimpleCommand, active: _ActiveHooks) -> list[HookBypass]:
+    index, cwd, cli_overrides = _parse_git_cli_prefix(
+        simple.args, simple.cwd, simple.env
+    )
+    if index >= len(simple.args):
+        return []
+    sub = simple.args[index].lower()
+    rest = simple.args[index + 1 :]
     if sub == "config":
         return _git_config(rest, cwd, active)
     if sub not in GATE_HOOKS:
         return []
+    overrides = [*_env_config_overrides(simple.env), *cli_overrides]
     found: list[HookBypass] = []
     if _no_verify(sub, rest):
         skipped = active(cwd, NO_VERIFY_HOOKS[sub])
         if skipped:
             found.append(HookBypass("--no-verify", sub, skipped))
-    if hooks_path_override is not None and not _keeps_hooks(
-        hooks_path_override, cwd, active
-    ):
-        skipped = active(cwd, GATE_HOOKS[sub])
-        if skipped:
-            shown = hooks_path_override or "(empty)"
-            found.append(HookBypass(f"core.hooksPath={shown}", sub, skipped))
-    switches = _env_switches(simple.env)
-    skipped = active(cwd, GATE_HOOKS[sub]) if switches else ()
-    if skipped:
-        in_use = active.managers(cwd)
-        for how, variable in switches:
-            # HUSKY=0 means nothing to a plain .git/hooks script.
-            if in_use is None or in_use.intersection(_SWITCH_MANAGERS[variable]):
-                found.append(HookBypass(how, sub, skipped))
+    found.extend(_hooks_path_override_bypasses(overrides, sub, cwd, active))
+    found.extend(_hook_config_override_bypasses(overrides, sub, cwd, active))
+    found.extend(_scope_env_bypasses(simple.env, sub, cwd, active))
+    found.extend(_env_switch_bypasses(simple.env, sub, cwd, active))
     return found
 
 
-def _managers_in_use(cwd: Path, directory: Path) -> frozenset[str] | None:
+def _last_hooks_path_override(overrides: list[_ConfigOverride]) -> str | None:
+    result: str | None = None
+    for ov in overrides:
+        if ov.key.lower() == _HOOKS_PATH_KEY:
+            result = "" if ov.value is None else ov.value
+    return result
+
+
+def _record_event_override(
+    name: str, ov: _ConfigOverride, event_cleared: dict[str, tuple[str, set[str]]]
+) -> None:
+    if ov.dynamic or ov.value == "":
+        event_cleared[name] = (ov.key, set())
+    elif name in event_cleared and ov.value:
+        event_cleared[name][1].add(ov.value)
+
+
+def _collect_hook_override_states(
+    overrides: list[_ConfigOverride],
+) -> tuple[
+    dict[str, tuple[str, bool | None, bool]],
+    dict[str, tuple[str, set[str]]],
+    dict[str, tuple[str, str | None, bool]],
+]:
+    enabled_state: dict[str, tuple[str, bool | None, bool]] = {}
+    event_cleared: dict[str, tuple[str, set[str]]] = {}
+    command_state: dict[str, tuple[str, str | None, bool]] = {}
+    for ov in overrides:
+        parsed = _parse_hook_config_key(ov.key)
+        if parsed is None:
+            continue
+        name, prop = parsed
+        if prop == "enabled":
+            flag = None if ov.dynamic else _git_bool(ov.value)
+            enabled_state[name] = (ov.key, flag, ov.dynamic)
+        elif prop == "event":
+            _record_event_override(name, ov, event_cleared)
+        elif prop == "command":
+            command_state[name] = (ov.key, ov.value, ov.dynamic)
+    return enabled_state, event_cleared, command_state
+
+
+def _enabled_override_bypasses(
+    enabled_state: dict[str, tuple[str, bool | None, bool]],
+    sub: str,
+    gate_events: tuple[str, ...],
+    cwd: Path,
+    active: _ActiveHooks,
+) -> list[HookBypass]:
+    found: list[HookBypass] = []
+    for name, (key, flag, dynamic) in enabled_state.items():
+        if flag is True:
+            continue
+        skipped = _affected_hook_events(
+            name, gate_events, cwd, active, include_event=True
+        )
+        if skipped:
+            label = f"{key}=$..." if dynamic else f"{key}=false"
+            found.append(HookBypass(label, sub, skipped))
+    return found
+
+
+def _event_override_bypasses(
+    event_cleared: dict[str, tuple[str, set[str]]],
+    sub: str,
+    gate_events: tuple[str, ...],
+    cwd: Path,
+    active: _ActiveHooks,
+) -> list[HookBypass]:
+    found: list[HookBypass] = []
+    for name, (key, readded) in event_cleared.items():
+        affected = _affected_hook_events(
+            name, gate_events, cwd, active, include_event=False
+        )
+        skipped = tuple(ev for ev in affected if ev not in readded)
+        if skipped:
+            found.append(HookBypass(f"{key}=", sub, skipped))
+    return found
+
+
+def _same_command(val: str | None, dynamic: bool, command: str) -> bool:
+    return not dynamic and val is not None and val.strip() == command.strip()
+
+
+def _one_command_override_bypass(
+    name: str,
+    key: str,
+    val: str | None,
+    dynamic: bool,
+    sub: str,
+    gate_events: tuple[str, ...],
+    cwd: Path,
+    active: _ActiveHooks,
+) -> HookBypass | None:
+    shown = "$..." if dynamic else (val or "(empty)")
+    if active.config(cwd) is None:
+        return HookBypass(f"{key}={shown}", sub, gate_events)
+    hook = active.config_hook(cwd, name)
+    if hook is None or _same_command(val, dynamic, hook.command):
+        return None
+    skipped = tuple(ev for ev in gate_events if ev in hook.events)
+    return HookBypass(f"{key}={shown}", sub, skipped) if skipped else None
+
+
+def _command_override_bypasses(
+    command_state: dict[str, tuple[str, str | None, bool]],
+    sub: str,
+    gate_events: tuple[str, ...],
+    cwd: Path,
+    active: _ActiveHooks,
+) -> list[HookBypass]:
+    found: list[HookBypass] = []
+    for name, (key, val, dynamic) in command_state.items():
+        bypass = _one_command_override_bypass(
+            name, key, val, dynamic, sub, gate_events, cwd, active
+        )
+        if bypass is not None:
+            found.append(bypass)
+    return found
+
+
+def _hook_config_override_bypasses(
+    overrides: list[_ConfigOverride],
+    sub: str,
+    cwd: Path,
+    active: _ActiveHooks,
+) -> list[HookBypass]:
+    """Per-command ``hook.<name>.*`` / ``hook.<event>.enabled`` overrides."""
+    gate_events = GATE_HOOKS[sub]
+    enabled_state, event_cleared, command_state = _collect_hook_override_states(
+        overrides
+    )
+    return [
+        *_enabled_override_bypasses(enabled_state, sub, gate_events, cwd, active),
+        *_event_override_bypasses(event_cleared, sub, gate_events, cwd, active),
+        *_command_override_bypasses(command_state, sub, gate_events, cwd, active),
+    ]
+
+
+def _affected_hook_events(
+    name: str,
+    events: tuple[str, ...],
+    cwd: Path,
+    active: _ActiveHooks,
+    *,
+    include_event: bool,
+) -> tuple[str, ...]:
+    if active.config(cwd) is None:
+        return events
+    hits: list[str] = []
+    hook = active.config_hook(cwd, name)
+    if hook is not None:
+        hits.extend(ev for ev in events if ev in hook.events)
+    if include_event and name in events and name in active(cwd, (name,)):
+        if name not in hits:
+            hits.append(name)
+    return tuple(hits)
+
+
+def _scope_env_bypasses(
+    env: dict[str, str], sub: str, cwd: Path, active: _ActiveHooks
+) -> list[HookBypass]:
+    """``GIT_CONFIG_GLOBAL`` / ``GIT_CONFIG_NOSYSTEM`` / ``GIT_CONFIG_SYSTEM``
+    disabling global or system hooks."""
+    found: list[HookBypass] = []
+    gate_events = GATE_HOOKS[sub]
+    if "GIT_CONFIG_GLOBAL" in env:
+        skipped = active.scope_hooks(cwd, "global", gate_events)
+        if skipped:
+            val = env["GIT_CONFIG_GLOBAL"].strip() or "(empty)"
+            found.append(HookBypass(f"GIT_CONFIG_GLOBAL={val}", sub, skipped))
+    nosystem = env.get("GIT_CONFIG_NOSYSTEM", "").strip()
+    if nosystem and _git_bool(nosystem) is not False:
+        skipped = active.scope_hooks(cwd, "system", gate_events)
+        if skipped:
+            found.append(HookBypass(f"GIT_CONFIG_NOSYSTEM={nosystem}", sub, skipped))
+    elif "GIT_CONFIG_SYSTEM" in env:
+        skipped = active.scope_hooks(cwd, "system", gate_events)
+        if skipped:
+            val = env["GIT_CONFIG_SYSTEM"].strip() or "(empty)"
+            found.append(HookBypass(f"GIT_CONFIG_SYSTEM={val}", sub, skipped))
+    return found
+
+
+def _managers_in_use(
+    cwd: Path, directory: Path, configured: ConfigHooks
+) -> frozenset[str] | None:
     top = _toplevel(cwd) or cwd
     try:
         parts = Path(os.path.normpath(str(directory))).parts
     except (OSError, ValueError):
         parts = ()
-    scripts = _hook_scripts_text(directory)
+    scripts = _hook_scripts_text(directory, configured)
     if scripts is None:
         return None  # an installed hook that cannot be read: assume any manager
     found = set()
@@ -308,16 +879,19 @@ def _managers_in_use(cwd: Path, directory: Path) -> frozenset[str] | None:
     return frozenset(found)
 
 
-def _hook_scripts_text(directory: Path) -> str | None:
-    """The installed gate hooks' text, lower-cased; None when one of them is
-    a symlink, too large or unreadable."""
+def _hook_scripts_text(directory: Path, configured: ConfigHooks) -> str | None:
+    """The installed gate hooks' script text and config commands, lower-cased;
+    None when a file-based hook is a symlink, too large or unreadable."""
     texts = []
     for name in sorted(ALL_GATE_HOOKS):
-        if _hook_active(directory, name):
+        if name not in configured.disabled_events and _hook_active(directory, name):
             text = _small_text(directory / name)
             if text is None:
                 return None
             texts.append(text.lower())
+        for hook in configured.by_event.get(name, ()):
+            texts.append(hook.name.lower())
+            texts.append(hook.command.lower())
     return "\n".join(texts)
 
 
@@ -371,22 +945,46 @@ def _cluster_has_n(letters: str, sub: str) -> bool:
     return False
 
 
-def _env_hooks_path(env: dict[str, str]) -> str | None:
+def _env_config_overrides(env: dict[str, str]) -> list[_ConfigOverride]:
+    overrides: list[_ConfigOverride] = []
+    params = env.get("GIT_CONFIG_PARAMETERS", "")
+    if params:
+        overrides.extend(_parse_git_config_parameters(params))
     try:
         count = int(env.get("GIT_CONFIG_COUNT", "0") or 0)
     except ValueError:
         count = 0
     for number in range(min(count, 50)):
-        key = env.get(f"GIT_CONFIG_KEY_{number}", "")
-        if key.strip().lower() == _HOOKS_PATH_KEY:
-            return env.get(f"GIT_CONFIG_VALUE_{number}", "")
-    params = env.get("GIT_CONFIG_PARAMETERS", "")
-    match = re.search(r"'?core\.hookspath'?\s*=\s*'([^']*)'", params, re.IGNORECASE)
-    if match:
-        return match.group(1)
-    if re.search(r"core\.hookspath", params, re.IGNORECASE):
-        return ""
-    return None
+        key = env.get(f"GIT_CONFIG_KEY_{number}", "").strip()
+        if key:
+            overrides.append(
+                _ConfigOverride(key, env.get(f"GIT_CONFIG_VALUE_{number}", ""))
+            )
+    return overrides
+
+
+def _parse_git_config_parameters(params: str) -> list[_ConfigOverride]:
+    overrides: list[_ConfigOverride] = []
+    try:
+        tokens = shlex.split(params)
+    except ValueError:
+        match = re.search(r"'?core\.hookspath'?\s*=\s*'([^']*)'", params, re.IGNORECASE)
+        if match:
+            overrides.append(_ConfigOverride("core.hooksPath", match.group(1)))
+        elif re.search(r"core\.hookspath", params, re.IGNORECASE):
+            overrides.append(_ConfigOverride("core.hooksPath", ""))
+        for hook_match in re.finditer(
+            r"'?(hook\.[^\s'=]+)'?(?:\s*=\s*'([^']*)')?", params, re.IGNORECASE
+        ):
+            overrides.append(
+                _ConfigOverride(hook_match.group(1), hook_match.group(2))
+            )
+        return overrides
+    for token in tokens:
+        key, has_eq, value = token.partition("=")
+        if key.strip():
+            overrides.append(_ConfigOverride(key.strip(), value if has_eq else None))
+    return overrides
 
 
 def _env_switches(env: dict[str, str]) -> list[tuple[str, str]]:
@@ -409,6 +1007,10 @@ def _env_switches(env: dict[str, str]) -> list[tuple[str, str]]:
         found.append((f"SKIP={value('SKIP')}", "SKIP"))
     if value("PRE_COMMIT_ALLOW_NO_CONFIG"):
         found.append(("PRE_COMMIT_ALLOW_NO_CONFIG", "PRE_COMMIT_ALLOW_NO_CONFIG"))
+    if value("PREK_SKIP"):
+        found.append((f"PREK_SKIP={value('PREK_SKIP')}", "PREK_SKIP"))
+    if value("PREK_ALLOW_NO_CONFIG"):
+        found.append(("PREK_ALLOW_NO_CONFIG", "PREK_ALLOW_NO_CONFIG"))
     if value("LEFTHOOK").lower() in {"0", "false"} and "LEFTHOOK" in env:
         found.append((f"LEFTHOOK={value('LEFTHOOK')}", "LEFTHOOK"))
     if value("LEFTHOOK_EXCLUDE"):
@@ -422,75 +1024,223 @@ def _env_switches(env: dict[str, str]) -> list[tuple[str, str]]:
     return found
 
 
-def _git_config(args: list[str], cwd: Path, active) -> list[HookBypass]:
+_GIT_CONFIG_READ_FLAGS = frozenset(
+    {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list"}
+)
+_GIT_CONFIG_READ_SUBCOMMANDS = frozenset({"get", "list", "edit"})
+
+
+def _git_config_alias(
+    raw_key: str, words: list[str], cwd: Path, active: _ActiveHooks
+) -> list[HookBypass]:
+    if len(words) < 2:
+        return []
+    value = " ".join(words[1:])
+    if not (
+        re.search(r"(?:^|\s)--no-veri", value)
+        or re.search(r"\bcommit\b[^|;&]*\s-[A-Za-z]*n", value)
+    ):
+        return []
+    current = active(cwd, tuple(sorted(ALL_GATE_HOOKS)))
+    if not current:
+        return []
+    return [HookBypass(f"git alias {raw_key} with --no-verify", "config", current)]
+
+
+def _git_config_mode(
+    words: list[str], flags: list[str]
+) -> tuple[list[str], bool, bool]:
+    unset = bool({"--unset", "--unset-all"}.intersection(flags))
+    remove_section = "--remove-section" in flags
+    if words and words[0] in {"set", "unset", "remove-section"}:
+        unset = unset or words[0] == "unset"
+        remove_section = remove_section or words[0] == "remove-section"
+        words = words[1:]
+    return words, unset, remove_section
+
+
+def _git_config(args: list[str], cwd: Path, active: _ActiveHooks) -> list[HookBypass]:
     """``git config`` writes that switch hooks off for later commands."""
+    raw_words, flags = _parse_git_config_args(args)
+    words, unset, remove_section = _git_config_mode(raw_words, flags)
+    if _GIT_CONFIG_READ_FLAGS.intersection(flags) or not words:
+        return []
+    if words[0] in _GIT_CONFIG_READ_SUBCOMMANDS:
+        return []
+    if remove_section:
+        return _git_config_remove_section(words[0], cwd, active)
+    raw_key = words[0]
+    key = raw_key.lower()
+    if key == _HOOKS_PATH_KEY:
+        return _git_config_hooks_path(words, unset, cwd, active)
+    if key.startswith("hook."):
+        return _git_config_hook_key(raw_key, words, flags, unset, cwd, active)
+    if key.startswith("alias."):
+        return _git_config_alias(raw_key, words, cwd, active)
+    return []
+
+
+def _parse_git_config_args(args: list[str]) -> tuple[list[str], list[str]]:
     words: list[str] = []
     flags: list[str] = []
     index = 0
     while index < len(args):
         arg = args[index]
+        if arg == "--":
+            words.extend(args[index + 1 :])
+            break
         if arg in {"-f", "--file", "--blob", "--type", "--default", "--comment",
                    "--value", "--url"}:  # fmt: skip
             index += 2
             continue
         (flags if arg.startswith("-") else words).append(arg)
         index += 1
-    unset = any(flag in {"--unset", "--unset-all"} for flag in flags)
-    if words and words[0] in {"set", "unset"}:
-        unset = unset or words[0] == "unset"
-        words = words[1:]
-    if any(
-        flag in {"--get", "--get-all", "--get-regexp", "-l", "--list"} for flag in flags
-    ):
-        return []
-    if words and words[0] in {"get", "list", "edit"}:
-        return []
-    if not words:
-        return []
-    key = words[0].lower()
-    if key == _HOOKS_PATH_KEY:
-        if unset:
-            directory = active.directory(cwd)
-            if directory is not None and _is_default_hooks_dir(directory):
-                return []  # no core.hooksPath set: unsetting changes nothing
-            current = active(cwd, tuple(sorted(ALL_GATE_HOOKS)))
-            if current:
-                return [
-                    HookBypass("git config --unset core.hooksPath", "config", current)
-                ]
-            return []
-        if len(words) < 2:
-            return []  # reads the value
-        target = words[1]
-        if _keeps_hooks(target, cwd, active):
-            return []
-        current = active(cwd, tuple(sorted(ALL_GATE_HOOKS)))
+    return words, flags
+
+
+def _git_config_hooks_path(
+    words: list[str], unset: bool, cwd: Path, active: _ActiveHooks
+) -> list[HookBypass]:
+    all_gates = tuple(sorted(ALL_GATE_HOOKS))
+    if unset:
+        directory = active.directory(cwd)
+        if directory is not None and _is_default_hooks_dir(directory):
+            return []  # no core.hooksPath set: unsetting changes nothing
+        current = active.hookdir(cwd, all_gates)
         if current:
-            return [
-                HookBypass(f"git config core.hooksPath {target}", "config", current)
-            ]
+            return [HookBypass("git config --unset core.hooksPath", "config", current)]
         return []
-    if key.startswith("alias.") and len(words) >= 2:
-        value = " ".join(words[1:])
-        if re.search(r"(?:^|\s)--no-veri", value) or re.search(
-            r"\bcommit\b[^|;&]*\s-[A-Za-z]*n", value
-        ):
-            current = active(cwd, tuple(sorted(ALL_GATE_HOOKS)))
-            if current:
-                return [
-                    HookBypass(
-                        f"git alias {words[0]} with --no-verify", "config", current
-                    )
-                ]
+    if len(words) < 2:
+        return []  # reads the value
+    target = words[1]
+    if _keeps_hooks(target, cwd, active):
+        return []
+    current = active.hookdir(cwd, all_gates)
+    if current:
+        return [HookBypass(f"git config core.hooksPath {target}", "config", current)]
     return []
 
 
-def _keeps_hooks(target: str, cwd: Path, active) -> bool:
-    """Whether pointing core.hooksPath at ``target`` keeps hooks running:
-    true when nothing runs now, or the target holds at least one hook.
-    "/dev/null", an empty value, an unknown value or a directory without
-    hooks switches them off."""
-    if not active(cwd, tuple(sorted(ALL_GATE_HOOKS))):
+def _git_config_remove_section(
+    section: str, cwd: Path, active: _ActiveHooks
+) -> list[HookBypass]:
+    if len(section) <= 5 or section[:5].lower() != "hook.":
+        return []
+    hook_name = section[5:]
+    all_gates = tuple(sorted(ALL_GATE_HOOKS))
+    skipped = _affected_hook_events(
+        hook_name, all_gates, cwd, active, include_event=False
+    )
+    if not skipped:
+        return []
+    return [HookBypass(f"git config --remove-section {section}", "config", skipped)]
+
+
+def _git_config_hook_unset(
+    raw_key: str,
+    hook_name: str,
+    prop: str,
+    all_gates: tuple[str, ...],
+    cwd: Path,
+    active: _ActiveHooks,
+) -> list[HookBypass]:
+    if prop not in {"event", "command"}:
+        return []
+    skipped = _affected_hook_events(
+        hook_name, all_gates, cwd, active, include_event=False
+    )
+    if not skipped:
+        return []
+    return [HookBypass(f"git config --unset {raw_key}", "config", skipped)]
+
+
+def _git_config_hook_enabled(
+    raw_key: str,
+    hook_name: str,
+    value: str,
+    all_gates: tuple[str, ...],
+    cwd: Path,
+    active: _ActiveHooks,
+) -> list[HookBypass]:
+    if _git_bool(value) is not False:
+        return []
+    skipped = _affected_hook_events(
+        hook_name, all_gates, cwd, active, include_event=True
+    )
+    if not skipped:
+        return []
+    return [HookBypass(f"git config {raw_key} {value}", "config", skipped)]
+
+
+def _git_config_hook_event(
+    raw_key: str,
+    value: str,
+    flags: list[str],
+    skipped: tuple[str, ...],
+) -> list[HookBypass]:
+    if any(flag in {"--add", "--append"} for flag in flags) and value:
+        return []
+    if not value:
+        return [HookBypass(f"git config {raw_key} ''", "config", skipped)]
+    if set(skipped) == {value}:
+        return []
+    return [HookBypass(f"git config {raw_key} {value}", "config", skipped)]
+
+
+def _git_config_hook_property_write(
+    raw_key: str,
+    prop: str,
+    value: str,
+    flags: list[str],
+    hook: ConfigHook,
+    all_gates: tuple[str, ...],
+) -> list[HookBypass]:
+    skipped = tuple(ev for ev in all_gates if ev in hook.events)
+    if not skipped:
+        return []
+    if prop == "event":
+        return _git_config_hook_event(raw_key, value, flags, skipped)
+    if prop == "command" and value.strip() != hook.command.strip():
+        return [
+            HookBypass(f"git config {raw_key} {value or '(empty)'}", "config", skipped)
+        ]
+    return []
+
+
+def _git_config_hook_key(
+    raw_key: str,
+    words: list[str],
+    flags: list[str],
+    unset: bool,
+    cwd: Path,
+    active: _ActiveHooks,
+) -> list[HookBypass]:
+    parsed = _parse_hook_config_key(raw_key)
+    if parsed is None:
+        return []
+    hook_name, prop = parsed
+    all_gates = tuple(sorted(ALL_GATE_HOOKS))
+    if unset:
+        return _git_config_hook_unset(raw_key, hook_name, prop, all_gates, cwd, active)
+    if len(words) < 2:
+        return []  # reads the value
+    value = words[1]
+    if prop == "enabled":
+        return _git_config_hook_enabled(
+            raw_key, hook_name, value, all_gates, cwd, active
+        )
+    hook = active.config_hook(cwd, hook_name)
+    if hook is None:
+        return []
+    return _git_config_hook_property_write(raw_key, prop, value, flags, hook, all_gates)
+
+
+def _keeps_hooks(target: str, cwd: Path, active: _ActiveHooks) -> bool:
+    """Whether pointing core.hooksPath at ``target`` keeps file-based hooks
+    running: true when no hookdir hooks run now, or the target holds at least
+    one hook. "/dev/null", an empty value, an unknown value or a directory
+    without hooks switches them off."""
+    if not active.hookdir(cwd, tuple(sorted(ALL_GATE_HOOKS))):
         return True
     if target.strip().lower() in _NULL_PATHS or target.startswith("$"):
         return False
@@ -563,21 +1313,53 @@ def _drops_exec(mode: str) -> bool:
     return False
 
 
+def _removal_operands(simple: SimpleCommand, program: str) -> list[str]:
+    if program == "chmod":
+        rest = [arg for arg in simple.args if arg not in _CHMOD_FLAGS]
+        return rest[1:] if rest and _drops_exec(rest[0]) else []
+    operands = [arg for arg in simple.args if not arg.startswith("-")]
+    return operands[:-1] if program == "mv" and operands else operands
+
+
+def _is_active_hookdir_gate(
+    directory: Path, name: str, disabled: frozenset[str]
+) -> bool:
+    return (
+        name in ALL_GATE_HOOKS
+        and name not in disabled
+        and _hook_active(directory, name)
+    )
+
+
+def _matching_removed_hooks(
+    operands: list[str],
+    hooks_root: Path,
+    directory: Path,
+    cwd: Path,
+    disabled: frozenset[str],
+) -> list[str]:
+    hit: list[str] = []
+    for operand in operands:
+        path = Path(operand).expanduser()
+        path = Path(os.path.normpath(str(path if path.is_absolute() else cwd / path)))
+        if path == hooks_root:
+            hit.extend(
+                n
+                for n in sorted(ALL_GATE_HOOKS)
+                if _is_active_hookdir_gate(directory, n, disabled)
+            )
+        elif path.parent == hooks_root and _is_active_hookdir_gate(
+            directory, path.name, disabled
+        ):
+            hit.append(path.name)
+    return hit
+
+
 def _hook_file_removal(
     simple: SimpleCommand, program: str, active: _ActiveHooks
 ) -> list[HookBypass]:
-    if program == "chmod":
-        rest = [arg for arg in simple.args if arg not in _CHMOD_FLAGS]
-        if not rest or not _drops_exec(rest[0]):
-            return []
-        operands = rest[1:]
-    else:
-        operands = [arg for arg in simple.args if not arg.startswith("-")]
-        if program == "mv" and operands:
-            operands = operands[:-1]  # the destination
-    if not operands:
-        return []
-    if not any(_may_name_a_hook(operand) for operand in operands):
+    operands = _removal_operands(simple, program)
+    if not operands or not any(_may_name_a_hook(operand) for operand in operands):
         return []  # skip the git call for ordinary files
     directory = active.directory(simple.cwd)
     if directory is None:
@@ -586,20 +1368,9 @@ def _hook_file_removal(
         hooks_root = Path(os.path.normpath(str(directory)))
     except (OSError, ValueError):
         return []
-    hit: list[str] = []
-    for operand in operands:
-        path = Path(operand).expanduser()
-        path = Path(
-            os.path.normpath(str(path if path.is_absolute() else simple.cwd / path))
-        )
-        if path == hooks_root:
-            hit.extend(n for n in sorted(ALL_GATE_HOOKS) if _hook_active(directory, n))
-        elif (
-            path.parent == hooks_root
-            and path.name in ALL_GATE_HOOKS
-            and _hook_active(directory, path.name)
-        ):
-            hit.append(path.name)
+    configured = active.config(simple.cwd)
+    disabled = configured.disabled_events if configured is not None else frozenset()
+    hit = _matching_removed_hooks(operands, hooks_root, directory, simple.cwd, disabled)
     if not hit:
         return []
     verb = "chmod -x" if program == "chmod" else program
@@ -610,4 +1381,12 @@ def _hook_file_removal(
     ]
 
 
-__all__ = ["GATE_HOOKS", "HookBypass", "git_hooks_dir", "hook_bypasses"]
+__all__ = [
+    "ConfigHook",
+    "ConfigHooks",
+    "GATE_HOOKS",
+    "HookBypass",
+    "git_config_hooks",
+    "git_hooks_dir",
+    "hook_bypasses",
+]

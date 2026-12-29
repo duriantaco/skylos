@@ -9,6 +9,12 @@ from collections.abc import Mapping, Sequence
 _READ_ONLY_CONFIG_OVERRIDES = (
     "core.fsmonitor=false",
     f"core.hooksPath={os.devnull}",
+    "hook.post-checkout.enabled=false",
+    "hook.post-index-change.enabled=false",
+    "hook.post-merge.enabled=false",
+    "hook.reference-transaction.enabled=false",
+    "hook.fsmonitor-watchman.enabled=false",
+    "hook.pre-auto-gc.enabled=false",
     "core.untrackedCache=false",
     "core.pager=cat",
     "core.sshCommand=false",
@@ -95,14 +101,22 @@ _DIFF_CONFIG_KEY_RE = re.compile(
     r"^diff\.(?P<driver>.+)\.(?:command|textconv|cachetextconv|trustExitCode)$",
     re.IGNORECASE,
 )
+_HOOK_CONFIG_KEY_RE = re.compile(
+    r"^hook\.(?P<name>.+)\.(?:command|event|enabled)$",
+    re.IGNORECASE,
+)
 _SAFE_FILTER_DRIVER_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_SAFE_HOOK_NAME_RE = re.compile(
+    r"^[^\x00-\x1f\x7f=\s](?:[^\x00-\x1f\x7f=]*[^\x00-\x1f\x7f=\s])?$"
+)
 _MAX_FILTER_DRIVERS = 128
 _MAX_FILTER_DRIVER_LENGTH = 128
 _MAX_FILTER_CONFIG_OUTPUT = 128_000
 
 _FILTER_CONFIG_REGEX = (
     r"^(filter\..*\.(clean|smudge|process|required)"
-    r"|diff\..*\.(command|textconv|cachetextconv|trustExitCode))$"
+    r"|diff\..*\.(command|textconv|cachetextconv|trustExitCode)"
+    r"|hook\..*\.(command|event|enabled))$"
 )
 
 # Plumbing that reads refs, trees, blobs or the index without running any
@@ -178,18 +192,20 @@ _DIFF_DRIVER_OVERRIDES = (
     "cachetextconv=false",
     "trustExitCode=false",
 )
+_HOOK_CONFIG_OVERRIDES = ("enabled=false", "event=", "command=")
 
 
 def _configured_driver_keys(
     root: str | os.PathLike[str], env: Mapping[str, str], timeout: float
 ) -> list[str] | None:
-    """Every filter/diff driver config key, or ``None`` when Git cannot say."""
+    """Every filter/diff/hook config key from the repo, or ``None`` on error."""
 
     command = read_only_git_command(
         [
             "config",
             "--includes",
             "--null",
+            "--show-scope",
             "--name-only",
             "--get-regexp",
             _FILTER_CONFIG_REGEX,
@@ -214,30 +230,50 @@ def _configured_driver_keys(
         return None
     if len(result.stdout.encode("utf-8")) > _MAX_FILTER_CONFIG_OUTPUT:
         return None
-    return [key for key in result.stdout.split("\0") if key]
+    parts = result.stdout.split("\0")
+    keys: list[str] = []
+    index = 0
+    while index + 1 < len(parts):
+        scope = parts[index].strip().lower()
+        key = parts[index + 1]
+        index += 2
+        if key and scope != "command":
+            keys.append(key)
+    return keys
 
 
-def _driver_names(keys: Sequence[str]) -> tuple[set[str], set[str]] | None:
-    """(filter drivers, diff drivers), or ``None`` for any unsafe name."""
+def _driver_names(keys: Sequence[str]) -> tuple[set[str], set[str], set[str]] | None:
+    """(filter drivers, diff drivers, config hooks), or ``None`` for any unsafe name."""
 
     filter_drivers: set[str] = set()
     diff_drivers: set[str] = set()
+    hook_names: set[str] = set()
     for key in keys:
-        match = _FILTER_CONFIG_KEY_RE.fullmatch(key)
-        drivers = filter_drivers
-        if match is None:
-            match = _DIFF_CONFIG_KEY_RE.fullmatch(key)
-            drivers = diff_drivers
-        driver = match.group("driver") if match is not None else ""
-        if (
-            len(driver) > _MAX_FILTER_DRIVER_LENGTH
-            or _SAFE_FILTER_DRIVER_RE.fullmatch(driver) is None
-        ):
+        hook_match = _HOOK_CONFIG_KEY_RE.fullmatch(key)
+        if hook_match is not None:
+            name = hook_match.group("name")
+            if (
+                len(name) > _MAX_FILTER_DRIVER_LENGTH
+                or _SAFE_HOOK_NAME_RE.fullmatch(name) is None
+            ):
+                return None
+            hook_names.add(name)
+        else:
+            match = _FILTER_CONFIG_KEY_RE.fullmatch(key)
+            drivers = filter_drivers
+            if match is None:
+                match = _DIFF_CONFIG_KEY_RE.fullmatch(key)
+                drivers = diff_drivers
+            driver = match.group("driver") if match is not None else ""
+            if (
+                len(driver) > _MAX_FILTER_DRIVER_LENGTH
+                or _SAFE_FILTER_DRIVER_RE.fullmatch(driver) is None
+            ):
+                return None
+            drivers.add(driver)
+        if len(filter_drivers) + len(diff_drivers) + len(hook_names) > _MAX_FILTER_DRIVERS:
             return None
-        drivers.add(driver)
-        if len(filter_drivers) + len(diff_drivers) > _MAX_FILTER_DRIVERS:
-            return None
-    return filter_drivers, diff_drivers
+    return filter_drivers, diff_drivers, hook_names
 
 
 def content_filter_config_overrides(
@@ -246,20 +282,20 @@ def content_filter_config_overrides(
     environ: Mapping[str, str] | None = None,
     timeout: float = 10.0,
 ) -> tuple[str, ...] | None:
-    """Overrides that neutralize clean/process filters and diff drivers.
+    """Overrides that neutralize clean/process filters, diff drivers and config hooks.
 
     Returns a (possibly empty) tuple of ``-c`` values that set every
-    repository-configured filter and diff driver empty, or ``None`` when the
-    repository's filter configuration cannot be inspected safely. ``None`` means
-    the caller must refuse any worktree-hashing operation: running it could
-    execute a repository-defined filter or diff command.
+    repository-configured filter, diff driver and Git 2.54+ config hook empty
+    or disabled, or ``None`` when the repository's configuration cannot be
+    inspected safely. ``None`` means the caller must refuse any worktree-hashing
+    operation: running it could execute a repository-defined command.
     """
 
     keys = _configured_driver_keys(root, read_only_git_environment(environ), timeout)
     names = None if keys is None else _driver_names(keys)
     if names is None:
         return None
-    filter_drivers, diff_drivers = names
+    filter_drivers, diff_drivers, hook_names = names
     return tuple(
         [
             f"filter.{driver}.{setting}"
@@ -270,6 +306,11 @@ def content_filter_config_overrides(
             f"diff.{driver}.{setting}"
             for driver in sorted(diff_drivers)
             for setting in _DIFF_DRIVER_OVERRIDES
+        ]
+        + [
+            f"hook.{name}.{setting}"
+            for name in sorted(hook_names)
+            for setting in _HOOK_CONFIG_OVERRIDES
         ]
     )
 
