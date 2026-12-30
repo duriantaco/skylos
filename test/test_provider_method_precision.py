@@ -641,3 +641,164 @@ def test_mangled_call_does_not_reach_the_inherited_method(tmp_path):
         False,
     )
     assert {"app.CsvSource.__read", "app.ApiSource.__read"} <= unused
+
+
+def test_unreachable_mangled_base_method_does_not_rescue_private_callees(tmp_path):
+    unused, result = _scan(
+        tmp_path,
+        {
+            "app.py": """
+class CsvSource:
+    def __read(self):
+        return self._secret()
+
+    def _secret(self):
+        return 1
+
+
+class ApiSource:
+    def __read(self):
+        return 2
+
+    def _secret(self):
+        return 3
+
+
+class CsvImport(CsvSource):
+    def run(self):
+        return self.__read()
+
+
+class ApiImport(ApiSource):
+    def run(self):
+        return self.__read()
+
+
+print(CsvImport().run(), ApiImport().run())
+""",
+        },
+        80,
+        False,
+    )
+    assert "app.CsvSource._secret" in unused
+    assert "app.ApiSource._secret" in unused
+    assert "app.CsvSource._secret" not in _rescued(result)
+
+
+@pytest.mark.parametrize("grep_verify", [False, True])
+def test_external_mangled_call_does_not_rescue_private_callees(tmp_path, grep_verify):
+    unused, result = _scan(
+        tmp_path,
+        {
+            "app.py": """
+class First:
+    def __read(self):
+        return self._secret()
+
+    def _secret(self):
+        return 1
+
+
+class Second:
+    def __read(self):
+        return 2
+
+    def _secret(self):
+        return 3
+
+
+First().__read()
+print(Second())
+""",
+        },
+        80,
+        grep_verify,
+    )
+    assert "app.First._secret" not in _rescued(result)
+    assert {"app.First.__read", "app.First._secret"} <= unused
+
+
+def test_inherited_method_mangles_to_its_defining_class_without_subclass_collision(
+    tmp_path,
+):
+    unused, result = _scan(
+        tmp_path,
+        {
+            "app.py": """
+class Base:
+    def run(self):
+        return self.__step()
+
+    def __step(self):
+        return self._from_base()
+
+    def _from_base(self):
+        return 1
+
+
+class Other:
+    def _from_base(self):
+        return 2
+
+    def _from_sub(self):
+        return 3
+
+
+class Sub(Base):
+    def __step(self):
+        return self._from_sub()
+
+    def _from_sub(self):
+        return 4
+
+
+print(Sub().run(), Other())
+""",
+        },
+        80,
+        False,
+    )
+    assert "app.Base._from_base" not in unused
+    assert "app.Base._from_base" in _rescued(result)
+    assert "app.Sub._from_sub" not in _rescued(result)
+    assert "app.Other._from_base" not in _rescued(result)
+    assert "app.Other._from_sub" not in _rescued(result)
+
+
+def test_rebound_inherited_private_method_is_not_rescued(tmp_path):
+    unused, result = _scan(
+        tmp_path,
+        {
+            "app.py": """
+class Base:
+    def _load(self):
+        return 1
+
+
+class Other:
+    def _load(self):
+        return 2
+
+
+class Sub(Base):
+    def __init__(self):
+        self._load = lambda: 99
+
+    def run(self):
+        return self._load()
+
+
+print(Sub().run(), Other())
+""",
+        },
+        80,
+        False,
+    )
+    assert "app.Sub.run" not in unused
+    assert "app.Base._load" not in _rescued(result)
+    assert "app.Other._load" not in _rescued(result)
+    entries = {
+        row["qualified_name"]: row["classification"]
+        for row in result["dead_code_evidence"]["symbols"]
+    }
+    assert entries["app.Base._load"] == "likely_dead"

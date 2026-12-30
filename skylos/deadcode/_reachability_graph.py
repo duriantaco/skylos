@@ -38,6 +38,7 @@ class SourceReference:
     owner: str | None
     registration_only: bool = False
     dead_code: bool = False
+    excluded_target: str | None = None
 
 
 @dataclass
@@ -299,6 +300,7 @@ class ReferenceGraph:
         dead_code: bool = False,
         protect_unresolved: bool = True,
         proven: bool = True,
+        excluded_target: str | None = None,
     ) -> None:
         target = binding[1] if binding and binding[0] == "symbol" else None
         self._record_lines(
@@ -310,6 +312,7 @@ class ReferenceGraph:
                 owner,
                 registration_only=registration_only,
                 dead_code=dead_code,
+                excluded_target=excluded_target,
             ),
         )
         self._record_target_edge(

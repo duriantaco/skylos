@@ -1,15 +1,18 @@
 """Bounded callback forwarding into registry storage operations."""
 
 from __future__ import annotations
+
 import ast
-from typing import Sequence
-from skylos.deadcode.python_ast import ParsedPythonFile
+from collections.abc import Sequence
+
+from skylos.deadcode._reachability_bindings import namespace_name
 from skylos.deadcode._registration_common import (
     _FUNCTION_NODES,
-    _own_body_nodes,
     _is_signature_stub,
     _is_static,
+    _own_body_nodes,
 )
+from skylos.deadcode.python_ast import ParsedPythonFile
 
 _MAX_FORWARD_DEPTH = 4
 _REGISTRY_CALL_NAMES = {
@@ -27,12 +30,28 @@ _REGISTRY_CALL_NAMES = {
 
 
 class _MethodScope:
-    __slots__ = ("class_methods", "module_functions", "function_modules")
+    __slots__ = ("class_methods", "function_modules", "module_functions", "owner_names")
 
-    def __init__(self, class_methods, module_functions, function_modules=None):
+    def __init__(
+        self,
+        class_methods,
+        module_functions,
+        function_modules=None,
+        owner_names=None,
+    ):
         self.class_methods = class_methods
         self.module_functions = module_functions
         self.function_modules = function_modules or {}
+        self.owner_names = owner_names or {}
+
+    def nested_functions(self, caller, body):
+        """Closures retain the defining class of the method that created them."""
+        nested = {}
+        for node in body:
+            if isinstance(node, _FUNCTION_NODES):
+                nested[node.name] = node
+                self.owner_names[node] = self.owner_names.get(caller, "")
+        return nested
 
 
 def _wraps_arguments(call: ast.Call) -> bool:
@@ -88,7 +107,8 @@ class _RegistrationFlow:
             and func.value.id in {"self", "cls"}
         ):
             methods = []
-            for method in scope.class_methods.get(func.attr, ()):
+            attr = namespace_name(scope.owner_names.get(caller, ""), func.attr)
+            for method in scope.class_methods.get(attr, ()):
                 if not _is_signature_stub(method):
                     methods.append((method, scope))
             targets = []
@@ -118,10 +138,7 @@ class _RegistrationFlow:
 
     def _registers(self, func, param, scope, depth) -> bool:
         body = list(_own_body_nodes(func))
-        nested = {}
-        for node in body:
-            if isinstance(node, _FUNCTION_NODES):
-                nested[node.name] = node
+        nested = scope.nested_functions(func, body)
         aliases = {param}
         for _ in range(2):
             for node in body:
@@ -194,10 +211,15 @@ def _method_index(parsed_files: Sequence[ParsedPythonFile]):
             if not isinstance(node, ast.ClassDef):
                 continue
             class_methods: dict[str, list[ast.AST]] = {}
+            owner_names: dict[ast.AST, str] = {}
             for stmt in node.body:
                 if isinstance(stmt, _FUNCTION_NODES):
-                    class_methods.setdefault(stmt.name, []).append(stmt)
-            scope = _MethodScope(class_methods, module_functions)
+                    mangled = namespace_name(node.name, stmt.name)
+                    class_methods.setdefault(mangled, []).append(stmt)
+                    owner_names[stmt] = node.name
+            scope = _MethodScope(
+                class_methods, module_functions, owner_names=owner_names
+            )
             for name, methods in class_methods.items():
                 for method in methods:
                     index.setdefault(name, []).append((method, scope))

@@ -389,7 +389,7 @@ class _SourceDispatch(_ProviderCalls):
                 if receiver.kind == "module":
                     result.extend(
                         self.value(
-                            ast.Name(id=node.attr),
+                            ast.Name(id=self.mangle_attr(node.attr, context)),
                             receiver.node,
                             self.environments.setdefault(receiver.node, {}),
                             caller,
@@ -483,15 +483,13 @@ class _SourceDispatch(_ProviderCalls):
                             )
                         )
                     continue
-                if node.attr in receiver.fields:
+                attr = self.mangle_attr(node.attr, context)
+                if attr in receiver.fields:
                     result.extend(
-                        self.guarded(item, receiver)
-                        for item in receiver.fields[node.attr]
+                        self.guarded(item, receiver) for item in receiver.fields[attr]
                     )
                     continue
-                methods = self.method_scope(receiver.node).class_methods.get(
-                    node.attr, ()
-                )
+                methods = self.method_scope(receiver.node).class_methods.get(attr, ())
                 if len(methods) != 1:
                     result.append(
                         _DispatchValue(
@@ -953,13 +951,14 @@ class _SourceDispatch(_ProviderCalls):
                             # another branch, including imported module state.
                             self.invalidate([receiver])
                             continue
+                        attr = self.mangle_attr(target.attr, context)
                         members = self.method_scope(receiver.node).class_methods.get(
-                            target.attr, ()
+                            attr, ()
                         )
                         if any(method.decorator_list for method in members):
                             self.invalidate([receiver])
                         else:
-                            receiver.fields[target.attr] = values
+                            receiver.fields[attr] = values
                     else:
                         self.invalidate([receiver])
 

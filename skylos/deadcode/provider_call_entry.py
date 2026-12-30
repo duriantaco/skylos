@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import builtins
 
+from skylos.deadcode._reachability_bindings import namespace_name
 from skylos.deadcode._registration_common import _import_aliases
 from skylos.deadcode.provider_source_dispatch import (
     _AbruptDispatch,
@@ -54,6 +55,10 @@ class _CallEntry(_Replay):
                 env[statement.name] = [_DispatchValue(kind, statement)]
             elif isinstance(statement, (ast.Import, ast.ImportFrom)):
                 self._bind_imports(statement, context, env)
+        if isinstance(context, ast.FunctionDef) and statements is context.body:
+            # A completed call that fell through returns None. Empty evidence
+            # from a rejected invocation must still stop the replay.
+            return [None], True
         return [], True
 
     def _supported(self, statement):
@@ -63,7 +68,8 @@ class _CallEntry(_Replay):
             return not statement.decorator_list
         if isinstance(statement, ast.Assign):
             return all(
-                isinstance(target, ast.Name) and not _private(target.id)
+                (isinstance(target, ast.Name) and not _private(target.id))
+                or isinstance(target, ast.Attribute)
                 for target in statement.targets
             )
         return isinstance(
@@ -78,7 +84,7 @@ class _CallEntry(_Replay):
             return False
         methods = self.method_scope(node).class_methods
         return all(
-            self._known_member(name, binding, methods)
+            self._known_member(namespace_name(node.name, name), binding, methods)
             for name, binding in self._scope_bindings(node).items()
         )
 
@@ -86,11 +92,26 @@ class _CallEntry(_Replay):
     def _known_member(name, binding, methods):
         # The index can omit redeclarations and signature stubs. A missing
         # initializer could replace the method being looked up.
-        if binding is None or _private(name):
+        if binding is None:
             return False
         if isinstance(binding, ast.FunctionDef) or name == "__init__":
             return methods.get(name) == [binding]
         return True
+
+    def assign(self, target, values, context, env, caller):
+        if isinstance(target, ast.Attribute):
+            receiver = self.value(target.value, context, env, caller)[0]
+            if (
+                not isinstance(receiver, _DispatchValue)
+                or receiver.kind != "instance"
+                or target.attr.endswith("__")
+            ):
+                raise _AbruptDispatch
+            # Only ordinary instances are constructed by this replay. A field
+            # shadows a method even when the assigned callable is opaque.
+            receiver.fields[self.mangle_attr(target.attr, context)] = values
+            return
+        super().assign(target, values, context, env, caller)
 
     def _bind_imports(self, statement, context, env):
         key = self.file_for_node[context]
@@ -141,8 +162,12 @@ class _CallEntry(_Replay):
             return []
         if node in seen or len(seen) >= 40:
             raise _AbruptDispatch
-        if _private(getattr(node, "id", getattr(node, "attr", ""))):
+        if isinstance(node, ast.Name) and _private(node.id):
             raise _AbruptDispatch
+        if isinstance(node, ast.Lambda) and not (
+            node.args.defaults or any(node.args.kw_defaults)
+        ):
+            return [_DispatchValue("opaque_function", node)]
         if isinstance(node, ast.Call):
             return self._call(node, context, env, caller, seen)
         if isinstance(node, ast.BoolOp):

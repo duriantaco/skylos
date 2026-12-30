@@ -292,7 +292,8 @@ class _ProviderCalls(_RegistrationReceivers):
                 ):
                     continue
                 scope = self.method_scope(receiver)
-                methods = scope.class_methods.get(node.func.attr, ()) if scope else ()
+                attr = self.mangle_attr(node.func.attr, context)
+                methods = scope.class_methods.get(attr, ()) if scope else ()
                 if len(methods) == 1:
                     targets.add((methods[0], "function"))
         return targets
@@ -476,7 +477,11 @@ class _ProviderTargets:
                     pending.extend(initializers)
                 elif kind == "function" and self.source.executes_body(target, call):
                     pending.append(target)
-                    self.record(target, owner)
+                    # This walk knows the defining class, but loses the bound
+                    # instance. Only the receiver-aware passes below can prove
+                    # which private implementation survived overrides and writes.
+                    if not target.name.startswith("_"):
+                        self.record(target, owner)
 
 
 def find_provider_method_targets(

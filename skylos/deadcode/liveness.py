@@ -825,6 +825,14 @@ def _is_regex_word_identifier(value: str) -> bool:
     return re.fullmatch(r"[^\W\d]\w*", value) is not None
 
 
+def _is_provider_method_candidate(method: Any) -> bool:
+    if _is_support_file(method):
+        return False
+    name = getattr(method, "simple_name", "")
+    # Python mangles ``__name`` per class, so a subclass call cannot reach it.
+    return bool(name) and not name.startswith("__")
+
+
 def _rescue_unique_external_attr_calls(
     definitions,
     classes: dict[str, Any],
@@ -838,12 +846,8 @@ def _rescue_unique_external_attr_calls(
     for owner, methods in class_methods.items():
         if not _owner_live(classes, owner):
             continue
-        # Python mangles ``__name`` per class, so a subclass call cannot reach it.
         candidates.extend(
-            method
-            for method in methods
-            if not _is_support_file(method)
-            and not getattr(method, "simple_name", "").startswith("__")
+            method for method in methods if _is_provider_method_candidate(method)
         )
     for method, caller, execution_evidence in find_provider_method_targets(
         definitions,

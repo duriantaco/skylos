@@ -21,6 +21,8 @@ from skylos.analysis.implicit_refs import (
     pattern_tracker,
 )
 from skylos.analysis.python_imports import is_lazy_import, lazy_module_settings
+from skylos.deadcode._reachability_bindings import bound_names, namespace_name
+from skylos.deadcode._reachability_receivers import _plain_class
 from skylos.visitors.registration_decorators import (
     collect_local_registration_decorators,
 )
@@ -1429,6 +1431,7 @@ class Visitor(ast.NodeVisitor):
         self._explicit_global_loads: list[tuple[str, str | None, int]] = []
         self._complexity_stack = [0]
         self.class_bases = {}
+        self._private_method_keys: dict[str, dict[str, str]] = {}
         self._mro_cache = {}
         self.slotted_classes = set()
         self.property_chains = defaultdict(dict)
@@ -1583,6 +1586,7 @@ class Visitor(ast.NodeVisitor):
         self._alternative_import_names = _module_alternative_import_names(node)
         self._lazy_modules = lazy_module_settings(node)
         self._module_wrapper_names = _module_wrapper_names(node)
+        self._index_private_methods(node)
         for stmt in node.body:
             if (
                 isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -4861,13 +4865,60 @@ class Visitor(ast.NodeVisitor):
         for target in node.targets:
             self._mark_target_type(target, fqname)
 
+    def _index_private_methods(self, module: ast.Module) -> None:
+        """Leave custom attribute lookup and ambiguous class bindings unresolved."""
+        counts = None
+        for node in module.body:
+            if not isinstance(node, ast.ClassDef):
+                continue
+            keys = {
+                member.name: key
+                for member in node.body
+                if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and (key := namespace_name(node.name, member.name)) != member.name
+            }
+            if not keys:
+                continue
+            if counts is None:
+                counts = bound_names(module.body).counts
+            if counts[node.name] == 1 and _plain_class(node, counts):
+                owner = f"{self.mod}.{node.name}" if self.mod else node.name
+                self._private_method_keys[owner] = keys
+
+    def _private_attribute_name(self, node: ast.Attribute) -> str | None:
+        """Keep the source name only when this lookup uses the declaration key."""
+        name = node.attr
+        if not self._private_method_keys or not name.startswith("__"):
+            return name
+        if (
+            self.cls
+            and isinstance(node.value, ast.Name)
+            and node.value.id in {"self", "cls"}
+        ):
+            return name
+        owner = self._get_expr_type(node.value)
+        if not owner and isinstance(node.value, ast.Name):
+            owner = self.qual(node.value.id)
+        if not owner:
+            return name
+        declared = self._private_method_keys.get(owner, {}).get(name)
+        if not declared:
+            return name
+        lookup = namespace_name(self.cls or "", name)
+        if lookup == declared:
+            return name
+        return lookup if lookup != name else None
+
     def _resolve_attribute_callee_fqname(
         self, callee: ast.Attribute
     ) -> Optional[str]:
         parts = []
         cur: ast.expr = callee
         while isinstance(cur, ast.Attribute):
-            parts.append(cur.attr)
+            name = self._private_attribute_name(cur)
+            if name is None:
+                return None
+            parts.append(name)
             cur = cur.value
         if not isinstance(cur, ast.Name) or self._is_lambda_param(cur.id):
             return None
@@ -5173,15 +5224,18 @@ class Visitor(ast.NodeVisitor):
             self._attribute_writes.add(node.attr)
             return
 
-        self._used_attr_names.add(node.attr)
+        name = self._private_attribute_name(node)
+        if name is None:
+            return
+        self._used_attr_names.add(name)
         self._used_attr_names_with_context.add(
-            (node.attr, self.mod, self.cls or "", node.lineno)
+            (name, self.mod, self.cls or "", node.lineno)
         )
         receiver_kind, receiver = self._attribute_receiver(node.value)
-        self._attr_receivers.add((node.attr, receiver_kind, receiver))
-        if node.attr == "modules" and receiver_kind == "name" and receiver == "sys":
+        self._attr_receivers.add((name, receiver_kind, receiver))
+        if name == "modules" and receiver_kind == "name" and receiver == "sys":
             self._dynamic_module_access = True
-        if node.attr == "__dict__" and id(node) not in self._filtered_reflection_calls:
+        if name == "__dict__" and id(node) not in self._filtered_reflection_calls:
             dict_owner = self._class_dictionary_owner(node.value)
             if dict_owner:
                 self._pending_member_signals.append((dict_owner, "dict_class"))
@@ -5212,7 +5266,7 @@ class Visitor(ast.NodeVisitor):
                 param_qname = param_hit[1]
                 if param_qname in self.inferred_types:
                     type_name = self.inferred_types[param_qname]
-                    self.add_ref(f"{type_name}.{node.attr}")
+                    self.add_ref(f"{type_name}.{name}")
                     if self._current_function_qname:
                         for index, (_param_name, full_name) in enumerate(
                             self.current_function_params
@@ -5229,10 +5283,10 @@ class Visitor(ast.NodeVisitor):
                                     break
                                 self.param_method_refs[
                                     self._current_function_qname
-                                ].append((call_arg_index, type_name, node.attr))
+                                ].append((call_arg_index, type_name, name))
                                 self.param_method_refs[
                                     self._current_function_qname
-                                ].append((_param_name, type_name, node.attr))
+                                ].append((_param_name, type_name, name))
                                 break
 
             if self._is_active_type_parameter(base):
@@ -5240,7 +5294,7 @@ class Visitor(ast.NodeVisitor):
 
             if self.cls and base in {"self", "cls"}:
                 owner = f"{self.mod}.{self.cls}" if self.mod else self.cls
-                self.add_ref(f"{owner}.{node.attr}")
+                self.add_ref(f"{owner}.{name}")
                 return
 
             if (
@@ -5248,25 +5302,25 @@ class Visitor(ast.NodeVisitor):
                 and self.local_type_maps
                 and self.local_type_maps[-1].get(base)
             ):
-                self.add_ref(f"{self.local_type_maps[-1][base]}.{node.attr}")
+                self.add_ref(f"{self.local_type_maps[-1][base]}.{name}")
                 return
 
             if receiver_kind == "name":
-                dotted_attr = f"{receiver}.{node.attr}"
+                dotted_attr = f"{receiver}.{name}"
                 if not self._credit_dotted_attribute(node, dotted_attr):
                     self.add_ref(dotted_attr)
             else:
-                self.add_ref(f"{self.qual(base)}.{node.attr}")
+                self.add_ref(f"{self.qual(base)}.{name}")
 
         elif isinstance(node.value, ast.Call):
             qualified_class = self._get_call_type(node.value)
 
             if qualified_class:
-                self.add_ref(f"{qualified_class}.{node.attr}")
+                self.add_ref(f"{qualified_class}.{name}")
 
         elif isinstance(node.value, ast.Attribute):
             if receiver_kind == "name":
-                dotted_attr = f"{receiver}.{node.attr}"
+                dotted_attr = f"{receiver}.{name}"
                 if not self._credit_dotted_attribute(node, dotted_attr):
                     self.add_ref(dotted_attr)
             inner = node.value
@@ -5279,7 +5333,7 @@ class Visitor(ast.NodeVisitor):
                 attr_key = f"{owner}.{inner.attr}"
                 if attr_key in self.instance_attr_types:
                     type_name = self.instance_attr_types[attr_key]
-                    self.add_ref(f"{type_name}.{node.attr}")
+                    self.add_ref(f"{type_name}.{name}")
 
     def visit_annotation(self, node: Optional[ast.expr]) -> None:
         if node is not None:

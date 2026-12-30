@@ -569,13 +569,16 @@ class PythonReachabilityReport:
     def _relevant_hit(self, value: Any, name: str, target: str) -> bool:
         references = self._hit_references(value, name, target)
         return not references or not all(
-            ref.target is not None
-            and (
-                ref.target != target
-                or ref.registration_only
-                or ref.dead_code
-                or ref.owner in self.unreachable_keys
-                or ref.owner in self.silent_keys
+            ref.excluded_target == target
+            or (
+                ref.target is not None
+                and (
+                    ref.target != target
+                    or ref.registration_only
+                    or ref.dead_code
+                    or ref.owner in self.unreachable_keys
+                    or ref.owner in self.silent_keys
+                )
             )
             for ref in references
         )

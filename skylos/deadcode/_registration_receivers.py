@@ -1,20 +1,74 @@
 """Resolve receiver classes, member replacement and reachable patch owners."""
 
 from __future__ import annotations
+
 import ast
 from pathlib import Path
-from skylos.deadcode._reachability_bindings import bound_names
+
+from skylos.deadcode._reachability_bindings import bound_names, namespace_name
 from skylos.deadcode._registration_common import (
     _FUNCTION_NODES,
-    _is_static,
-    _is_signature_stub,
-    _import_aliases,
+    _attribute_root,
     _decorator_reference,
     _executed_nodes,
-    _attribute_root,
+    _import_aliases,
+    _is_signature_stub,
+    _is_static,
 )
 from skylos.deadcode._registration_flow import _MethodScope
 from skylos.deadcode._registration_sources import _RegistrationSourceIndex
+
+
+def _setattr_attribute_name(node: ast.Call, receiver: str) -> str | None:
+    if not (
+        isinstance(node.func, ast.Name)
+        and node.func.id == "setattr"
+        and len(node.args) >= 2
+    ):
+        return None
+    target, attr = node.args[0], node.args[1]
+    if (
+        isinstance(target, ast.Name)
+        and target.id == receiver
+        and isinstance(attr, ast.Constant)
+        and isinstance(attr.value, str)
+    ):
+        return attr.value
+    return None
+
+
+def _declared_methods(owner):
+    """Resolve declarations and shadowing assignments in the same namespace."""
+    counts = bound_names(owner.body).counts
+    implementations = {}
+    for stmt in owner.body:
+        if not isinstance(stmt, _FUNCTION_NODES):
+            continue
+        if _is_signature_stub(stmt):
+            counts[stmt.name] -= 1
+        else:
+            implementations[namespace_name(owner.name, stmt.name)] = stmt
+    bindings: dict[str, int] = {}
+    for name, count in counts.items():
+        key = namespace_name(owner.name, name)
+        bindings[key] = bindings.get(key, 0) + count
+    for key, count in bindings.items():
+        yield key, implementations.get(key) if count == 1 else None
+
+
+def _constructor_write_name(
+    node: ast.AST, receiver: str, owner_name: str
+) -> str | None:
+    if (
+        isinstance(node, ast.Attribute)
+        and isinstance(node.ctx, (ast.Store, ast.Del))
+        and isinstance(node.value, ast.Name)
+        and node.value.id == receiver
+    ):
+        return namespace_name(owner_name, node.attr)
+    if isinstance(node, ast.Call):
+        return _setattr_attribute_name(node, receiver)
+    return None
 
 
 class _RegistrationReceivers(_RegistrationSourceIndex):
@@ -23,50 +77,56 @@ class _RegistrationReceivers(_RegistrationSourceIndex):
         self.constructor_writes = {}
         self.scopes = {}
 
+    def _enclosing_class_name(self, node) -> str:
+        current = node
+        while current is not None:
+            if isinstance(current, ast.ClassDef):
+                return current.name
+            current = self.context(current)
+        return ""
+
+    def mangle_attr(self, name: str, context) -> str:
+        """Apply Python private name mangling for ``__name`` in ``context``."""
+        if not name.startswith("__"):
+            return name
+        return namespace_name(self._enclosing_class_name(context), name)
+
+    def _constructor_attribute_writes(self, owner) -> set[str]:
+        if owner in self.constructor_writes:
+            return self.constructor_writes[owner]
+        writes = set()
+        scope = self.method_scope(owner)
+        for initializer in scope.class_methods.get("__init__", ()):
+            params = [*initializer.args.posonlyargs, *initializer.args.args]
+            if not params:
+                continue
+            receiver = params[0].arg
+            init_owner = scope.owner_names.get(initializer, owner.name)
+            for node in _executed_nodes(initializer.body):
+                written = _constructor_write_name(node, receiver, init_owner)
+                if written is not None:
+                    writes.add(written)
+        self.constructor_writes[owner] = writes
+        return writes
+
     def member_rebound(self, expression, owner, name, context, *, instance=False):
-        if instance:
-            if owner not in self.constructor_writes:
-                writes = set()
-                scope = self.method_scope(owner)
-                for initializer in scope.class_methods.get("__init__", ()):
-                    params = [*initializer.args.posonlyargs, *initializer.args.args]
-                    if not params:
-                        continue
-                    receiver = params[0].arg
-                    for node in _executed_nodes(initializer.body):
-                        if (
-                            isinstance(node, ast.Attribute)
-                            and isinstance(node.ctx, (ast.Store, ast.Del))
-                            and isinstance(node.value, ast.Name)
-                            and node.value.id == receiver
-                        ):
-                            writes.add(node.attr)
-                        elif (
-                            isinstance(node, ast.Call)
-                            and isinstance(node.func, ast.Name)
-                            and node.func.id == "setattr"
-                            and len(node.args) >= 2
-                            and isinstance(node.args[0], ast.Name)
-                            and node.args[0].id == receiver
-                            and isinstance(node.args[1], ast.Constant)
-                            and isinstance(node.args[1].value, str)
-                        ):
-                            writes.add(node.args[1].value)
-                self.constructor_writes[owner] = writes
-            if name in self.constructor_writes[owner]:
-                return True
+        mangled = self.mangle_attr(name, context)
+        if instance and mangled in self._constructor_attribute_writes(owner):
+            return True
         current = context
         while current is not None:
             if isinstance(current, (ast.Module, ast.ClassDef, *_FUNCTION_NODES)):
                 self._scope_bindings(current)
+                write_owner = self._enclosing_class_name(current)
                 for write in self.member_writes[current]:
-                    if write.attr != name:
+                    if namespace_name(write_owner, write.attr) != mangled:
                         continue
-                    if isinstance(expression, ast.Name) and isinstance(
-                        write.value, ast.Name
+                    if (
+                        isinstance(expression, ast.Name)
+                        and isinstance(write.value, ast.Name)
+                        and expression.id == write.value.id
                     ):
-                        if expression.id == write.value.id:
-                            return True
+                        return True
                     if isinstance(write.value, ast.Name):
                         target = self.resolve(write.value, current)
                         if target == (owner, "class"):
@@ -150,7 +210,13 @@ class _RegistrationReceivers(_RegistrationSourceIndex):
                     self.modules[self.file_for_node[scope]],
                     parsed.path,
                 )
-                _, qualified = _decorator_reference(expression, names, modules, "")
+                _, qualified = _decorator_reference(
+                    expression,
+                    names,
+                    modules,
+                    "",
+                    owner_name=self._enclosing_class_name(context),
+                )
                 target = self._qualified(qualified or "", seen)
                 if target is not None:
                     return target
@@ -166,7 +232,8 @@ class _RegistrationReceivers(_RegistrationSourceIndex):
                     return None
                 scope = self.method_scope(receiver[0])
                 if scope:
-                    methods = scope.class_methods.get(expression.attr, ())
+                    attr = self.mangle_attr(expression.attr, context)
+                    methods = scope.class_methods.get(attr, ())
                 else:
                     methods = ()
                 if len(methods) == 1:
@@ -228,6 +295,7 @@ class _RegistrationReceivers(_RegistrationSourceIndex):
             return None
         seen = seen | {owner}
         methods = {}
+        owner_names = {}
         if len(owner.bases) == 1:
             base = self.resolve(owner.bases[0], self.context(owner))
             if base and base[1] == "class":
@@ -236,20 +304,18 @@ class _RegistrationReceivers(_RegistrationSourceIndex):
                 parent = None
             if parent is not None:
                 methods.update(parent.class_methods)
-        counts = bound_names(owner.body).counts
-        for statement in owner.body:
-            if isinstance(statement, _FUNCTION_NODES) and _is_signature_stub(statement):
-                counts[statement.name] -= 1
-        for name in counts:
-            methods.pop(name, None)
-        for statement in owner.body:
-            if isinstance(statement, _FUNCTION_NODES) and counts[statement.name] == 1:
-                methods[statement.name] = [statement]
+                owner_names.update(parent.owner_names)
+        for name, method in _declared_methods(owner):
+            if method is None:
+                methods.pop(name, None)
+            else:
+                methods[name] = [method]
+                owner_names[method] = owner.name
         parsed = self.files[self.file_for_node[owner]]
         functions = {}
         for node in parsed.tree.body:
             if isinstance(node, _FUNCTION_NODES):
                 functions[node.name] = node
-        scope = _MethodScope(methods, functions, self.function_modules)
+        scope = _MethodScope(methods, functions, self.function_modules, owner_names)
         self.scopes[owner] = scope
         return scope

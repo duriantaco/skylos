@@ -1,19 +1,22 @@
 """Bound receiver methods used as callback registration decorators."""
 
 from __future__ import annotations
+
 import ast
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Sequence
-from skylos.deadcode.python_ast import ParsedPythonFile
+from typing import Any
+
 from skylos.deadcode._registration_common import (
     _FUNCTION_NODES,
-    _own_body_nodes,
-    _resolved,
     _is_signature_stub,
     _is_static,
+    _own_body_nodes,
+    _resolved,
 )
 from skylos.deadcode._registration_flow import _method_index, _RegistrationFlow
 from skylos.deadcode._registration_receivers import _RegistrationReceivers
+from skylos.deadcode.python_ast import ParsedPythonFile
 
 
 def find_method_registered_targets(
@@ -117,8 +120,10 @@ def find_method_registered_targets(
                 if not isinstance(member, ast.Attribute):
                     continue
                 receivers.prepare(parsed)
-                receiver = receivers.resolve(member.value, receivers.context(node))
+                node_context = receivers.context(node)
+                receiver = receivers.resolve(member.value, node_context)
                 check = registering_factory if factory else registering
+                attr_name = receivers.mangle_attr(member.attr, node_context)
                 if (
                     receiver is None
                     or receiver[1] not in {"class", "instance"}
@@ -126,10 +131,10 @@ def find_method_registered_targets(
                         member.value,
                         receiver[0],
                         member.attr,
-                        receivers.context(node),
+                        node_context,
                         instance=receiver[1] == "instance",
                     )
-                    or not check(receiver[0], member.attr, receiver[1])
+                    or not check(receiver[0], attr_name, receiver[1])
                 ):
                     continue
                 if file_key is None:
@@ -144,11 +149,7 @@ def find_method_registered_targets(
 
 def _returns_registering_closure(method, scope, flow: _RegistrationFlow) -> bool:
     """Whether every return hands back a nested function that stores its argument."""
-    nested = {
-        statement.name: statement
-        for statement in _own_body_nodes(method)
-        if isinstance(statement, _FUNCTION_NODES)
-    }
+    nested = scope.nested_functions(method, _own_body_nodes(method))
     returned = [node.value for node in _own_returns(method)]
     # Applying a decorator that came back as None raises, so it decorates nothing.
     returned = [

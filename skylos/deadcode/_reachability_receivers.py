@@ -131,7 +131,6 @@ def _register_class_methods(
         if match is None:
             continue
         method_key, method = match
-        methods[member.name] = method_key
         methods[_namespace_name(node.name, member.name)] = method_key
         index.candidates[method_key] = method
         index.by_location[module.path, member.lineno] = method_key
