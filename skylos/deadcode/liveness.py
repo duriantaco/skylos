@@ -838,11 +838,12 @@ def _rescue_unique_external_attr_calls(
     for owner, methods in class_methods.items():
         if not _owner_live(classes, owner):
             continue
+        # Python mangles ``__name`` per class, so a subclass call cannot reach it.
         candidates.extend(
             method
             for method in methods
             if not _is_support_file(method)
-            and _is_public_name(getattr(method, "simple_name", ""))
+            and not getattr(method, "simple_name", "").startswith("__")
         )
     for method, caller, execution_evidence in find_provider_method_targets(
         definitions,

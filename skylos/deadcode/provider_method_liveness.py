@@ -451,6 +451,7 @@ class _ProviderTargets:
             isinstance(attr, ast.Attribute)
             and isinstance(attr.value, ast.Name)
             and attr.value.id in proxy_names
+            and not attr.attr.startswith("_")
             and attr.attr not in common_proxy_methods
         ):
             return
