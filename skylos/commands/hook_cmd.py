@@ -111,7 +111,8 @@ _INSTALL_HINT_RE = re.compile(
 )
 # Words a git-hook bypass needs; anything else skips the bypass parser.
 _BYPASS_HINT_RE = re.compile(
-    r"(?i)--no-v|hookspath|husky|lefthook|\bskip\w*=|pre_commit_allow|overcommit"
+    r"(?i)--no-v|hookspath|hook\.|husky|lefthook|\bskip\w*=|prek_skip="
+    r"|pre_commit_allow|prek_allow_no_config|overcommit"
     r"|git_config|alias\.|hooks|\bpre-commit\b|commit-msg|pre-push"
 )
 # "git commit -n" / "-anm": two linear searches, never one backtracking one.
@@ -1500,7 +1501,11 @@ def _hook_bypass_reason(command, cwd, deps, record) -> str | None:
     from skylos.commands.hook_git_bypass import hook_bypasses
     from skylos.commands.hook_shell_commands import simple_commands
 
-    bypasses = hook_bypasses(simple_commands(command, cwd), hooks_dir=deps.hooks_dir)
+    bypasses = hook_bypasses(
+        simple_commands(command, cwd),
+        hooks_dir=deps.hooks_dir,
+        env=deps.env,
+    )
     if not bypasses:
         return None
     record["bypasses"] = len(bypasses)

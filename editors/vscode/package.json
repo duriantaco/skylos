@@ -507,7 +507,7 @@
   },
   "overrides": {
     "@vscode/vsce@4.1.1": {
-      "minimatch": "11.0.10"
+      "minimatch": "11.0.25"
     }
   }
 }

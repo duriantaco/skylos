@@ -133,6 +133,9 @@ def _hostile_config(c, gpg_program: Path) -> str:
             "\tshowSignature = true",
             "[gpg]",
             f"\tprogram = {gpg_program}",
+            '[hook "evil-post-checkout"]',
+            "\tevent = post-checkout",
+            f"\tcommand = touch {c('hook_config_post_checkout')}",
             "",
         ]
     )
@@ -354,6 +357,9 @@ def test_read_only_overrides_cover_every_vector():
     overrides = set(_READ_ONLY_CONFIG_OVERRIDES)
     assert "core.fsmonitor=false" in overrides
     assert f"core.hooksPath={os.devnull}" in overrides
+    assert "hook.post-checkout.enabled=false" in overrides
+    assert "hook.post-index-change.enabled=false" in overrides
+    assert "hook.reference-transaction.enabled=false" in overrides
     assert "core.pager=cat" in overrides
     assert "core.sshCommand=false" in overrides
     assert "credential.helper=" in overrides
@@ -387,6 +393,25 @@ def test_filter_overrides_enumerate_hostile_drivers(hostile_repo):
     assert "filter.evil.required=false" in overrides
     assert "diff.evilconv.command=" in overrides
     assert "diff.evilconv.textconv=" in overrides
+    assert "hook.evil-post-checkout.enabled=false" in overrides
+    assert "hook.evil-post-checkout.event=" in overrides
+    assert "hook.evil-post-checkout.command=" in overrides
+
+
+def test_filter_overrides_handle_spaced_hook_names_and_reject_unsafe(tmp_path):
+    repo = tmp_path / "hooks-repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "hook.run linter.event", "pre-commit")
+    _git(repo, "config", "hook.run linter.command", "echo ok")
+    overrides = content_filter_config_overrides(repo)
+    assert overrides is not None
+    assert "hook.run linter.enabled=false" in overrides
+    assert "hook.run linter.event=" in overrides
+    assert "hook.run linter.command=" in overrides
+
+    _git(repo, "config", "hook.bad=name.event", "pre-commit")
+    assert content_filter_config_overrides(repo) is None
 
 
 def test_filter_overrides_empty_for_clean_repo(tmp_path):

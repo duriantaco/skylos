@@ -437,3 +437,249 @@ def test_ordinary_file_removal_skips_the_git_lookup(tmp_path):
 
     hook_bypasses(simple_commands("rm -rf dist build/*.o", tmp_path), hooks_dir=lookup)
     assert calls == []
+
+
+# --------------------------------------------------------------------------
+# Git 2.54+ config-based hooks (real git repositories end-to-end)
+# --------------------------------------------------------------------------
+
+
+def _isolated_git_env(home: Path) -> dict[str, str]:
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("GIT_")
+    }
+    env["HOME"] = str(home)
+    env["XDG_CONFIG_HOME"] = str(home / ".config")
+    return env
+
+
+def _git_env(repo: Path, env: dict[str, str], *args: str) -> None:
+    subprocess.run(
+        ["git", *args], cwd=repo, env=env, check=True, capture_output=True
+    )
+
+
+def _run_real_pre_bash(
+    repo: Path, home: Path, command: str, *, client: str = "claude"
+):
+    stdout = io.StringIO()
+    env = {**_isolated_git_env(home), "CLAUDE_PROJECT_DIR": str(repo)}
+    deps = HookDeps(env=env)
+    if client == "cursor":
+        payload = {
+            "hook_event_name": "beforeShellExecution",
+            "command": command,
+            "cwd": str(repo),
+        }
+    else:
+        payload = {
+            "session_id": "s1",
+            "tool_name": "Bash",
+            "tool_input": {"command": command},
+            "cwd": str(repo),
+        }
+        if client == "codex":
+            payload["turn_id"] = "t1"
+    code = run_hook_command(
+        ["pre-bash", "--client", client],
+        stdin=io.StringIO(json.dumps(payload)),
+        stdout=stdout,
+        deps=deps,
+    )
+    text = stdout.getvalue().strip()
+    return code, (json.loads(text) if text else None)
+
+
+def _init_config_hook_repo(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
+    home = tmp_path / "home"
+    home.mkdir()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    env = _isolated_git_env(home)
+    try:
+        _git_env(repo, env, "init", "-q")
+    except (OSError, subprocess.CalledProcessError):
+        pytest.skip("git not available")
+    return repo, home, env
+
+
+@pytest.mark.parametrize("client", ["claude", "codex", "cursor"])
+def test_config_based_hook_blocks_no_verify_all_clients(tmp_path, client):
+    repo, home, env = _init_config_hook_repo(tmp_path)
+    _git_env(repo, env, "config", "hook.demo.event", "pre-commit")
+    _git_env(repo, env, "config", "hook.demo.command", "exit 1")
+
+    code, out = _run_real_pre_bash(
+        repo, home, "git commit --no-verify -m x", client=client
+    )
+    assert code == 0
+    if client == "cursor":
+        assert out["permission"] == "deny"
+        assert "pre-commit" in out["agent_message"]
+    else:
+        spec = out["hookSpecificOutput"]
+        assert spec["permissionDecision"] == "deny"
+        assert "--no-verify" in spec["permissionDecisionReason"]
+        assert "pre-commit" in spec["permissionDecisionReason"]
+
+    _, allowed = _run_real_pre_bash(repo, home, "git commit -m x", client=client)
+    if client == "cursor":
+        assert allowed == {"permission": "allow"}
+    else:
+        assert allowed is None
+
+
+def test_global_config_hook_and_prek_switches_are_detected(tmp_path):
+    repo, home, env = _init_config_hook_repo(tmp_path)
+    (home / ".gitconfig").write_text(
+        '[hook "prek-managed-pre-commit"]\n'
+        "\tevent = pre-commit\n"
+        "\tcommand = prek hook-impl --hook-type=pre-commit\n",
+        encoding="utf-8",
+    )
+
+    for command in (
+        "git commit --no-verify -m x",
+        "PREK_SKIP=ruff git commit -m x",
+        "SKIP=ruff git commit -m x",
+        "PREK_ALLOW_NO_CONFIG=1 git commit -m x",
+        "GIT_CONFIG_GLOBAL=/dev/null git commit -m x",
+        "git -c hook.prek-managed-pre-commit.enabled=false commit -m x",
+        "git config --local hook.prek-managed-pre-commit.enabled false",
+    ):
+        _, out = _run_real_pre_bash(repo, home, command)
+        assert out is not None, command
+        assert out["hookSpecificOutput"]["permissionDecision"] == "deny", command
+
+    # Disabling the global hook locally makes it inactive.
+    _git_env(repo, env, "config", "--local", "hook.prek-managed-pre-commit.enabled", "false")
+    _, out = _run_real_pre_bash(repo, home, "git commit --no-verify -m x")
+    assert out is None
+
+
+def test_config_hook_semantics_inactive_states(tmp_path):
+    repo, home, env = _init_config_hook_repo(tmp_path)
+
+    # Event without a command does not run.
+    _git_env(repo, env, "config", "hook.only-event.event", "pre-commit")
+    _, out = _run_real_pre_bash(repo, home, "git commit --no-verify -m x")
+    assert out is None
+
+    # Empty event resets prior events for that hook.
+    _git_env(repo, env, "config", "hook.only-event.command", "exit 1")
+    _git_env(repo, env, "config", "--add", "hook.only-event.event", "")
+    _, out = _run_real_pre_bash(repo, home, "git commit --no-verify -m x")
+    assert out is None
+
+    # Event-level hook.<event>.enabled=false disables hookdir scripts too.
+    _hooks(repo / ".git" / "hooks", "pre-commit")
+    _git_env(repo, env, "config", "hook.pre-commit.enabled", "false")
+    _, out = _run_real_pre_bash(repo, home, "git commit --no-verify -m x")
+    assert out is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git -c hook.My.Demo.enabled=false commit -m x",
+        "git -chook.My.Demo.enabled=false commit -m x",
+        "git -c hook.My.Demo.enabled=0 commit -m x",
+        "git -c hook.My.Demo.enabled= commit -m x",
+        "git --config-env=hook.My.Demo.enabled=FLAG commit -m x",
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=hook.My.Demo.enabled GIT_CONFIG_VALUE_0=false git commit -m x",
+        "GIT_CONFIG_PARAMETERS=\"'hook.My.Demo.enabled'='false'\" git commit -m x",
+        "git -c hook.My.Demo.event= commit -m x",
+        "git -c hook.My.Demo.event= -c hook.My.Demo.event=commit-msg commit -m x",
+        "git -c hook.My.Demo.command=true commit -m x",
+        "git -c hook.My.Demo.command= commit -m x",
+        "git -c hook.pre-commit.enabled=false commit -m x",
+        "git config hook.My.Demo.enabled false",
+        "git config set hook.My.Demo.enabled false",
+        "git config hook.pre-commit.enabled false",
+        "git config hook.My.Demo.event ''",
+        "git config --add hook.My.Demo.event ''",
+        "git config hook.My.Demo.event post-commit",
+        "git config --unset hook.My.Demo.event",
+        "git config --unset-all hook.My.Demo.event",
+        "git config unset hook.My.Demo.event",
+        "git config --unset hook.My.Demo.command",
+        "git config hook.My.Demo.command true",
+        "git config --remove-section hook.My.Demo",
+        "git config remove-section hook.My.Demo",
+    ],
+)
+def test_config_hook_tampering_commands_are_denied(tmp_path, command):
+    repo, home, env = _init_config_hook_repo(tmp_path)
+    _git_env(repo, env, "config", "hook.My.Demo.event", "pre-commit")
+    _git_env(repo, env, "config", "--add", "hook.My.Demo.event", "commit-msg")
+    _git_env(repo, env, "config", "hook.My.Demo.command", "exit 1")
+
+    _, out = _run_real_pre_bash(repo, home, command)
+    assert out is not None, command
+    assert out["hookSpecificOutput"]["permissionDecision"] == "deny", command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # core.hooksPath does not stop config-based hooks when no hookdir scripts exist.
+        "git -c core.hooksPath=/dev/null commit -m x",
+        "git config core.hooksPath /dev/null",
+        "git config --unset core.hooksPath",
+        # Enabling or inspecting hooks is not a bypass.
+        "git -c hook.My.Demo.enabled=true commit -m x",
+        "git -c hook.My.Demo.enabled commit -m x",
+        "git -c hook.My.Demo.enabled=false -c hook.My.Demo.enabled=true commit -m x",
+        "git -c hook.My.Demo.event=pre-push commit -m x",
+        "git -c hook.My.Demo.event= -c hook.My.Demo.event=pre-commit commit -m x",
+        "git config hook.My.Demo.enabled true",
+        "git config --unset hook.My.Demo.enabled",
+        "git config --add hook.My.Demo.event pre-push",
+        "git config set --append hook.My.Demo.event pre-push",
+        "git config --get hook.My.Demo.event",
+        "git config hook.new-linter.event pre-commit",
+        "git config --remove-section hook.unrelated",
+        # Local hook is unaffected by GIT_CONFIG_GLOBAL.
+        "GIT_CONFIG_GLOBAL=/dev/null git commit -m x",
+    ],
+)
+def test_config_hook_non_bypasses_are_allowed(tmp_path, command):
+    repo, home, env = _init_config_hook_repo(tmp_path)
+    _git_env(repo, env, "config", "hook.My.Demo.event", "pre-commit")
+    _git_env(repo, env, "config", "hook.My.Demo.command", "exit 1")
+
+    _, out = _run_real_pre_bash(repo, home, command)
+    assert out is None, command
+
+
+def test_event_level_disable_blocks_file_based_hook_bypass(tmp_path):
+    repo, home, _ = _init_config_hook_repo(tmp_path)
+    _hooks(repo / ".git" / "hooks", "pre-commit")
+
+    for command in (
+        "git -c hook.pre-commit.enabled=false commit -m x",
+        "git config hook.pre-commit.enabled false",
+    ):
+        _, out = _run_real_pre_bash(repo, home, command)
+        assert out is not None, command
+        assert out["hookSpecificOutput"]["permissionDecision"] == "deny", command
+
+
+def test_global_core_hooks_path_is_discovered(tmp_path):
+    repo, home, _ = _init_config_hook_repo(tmp_path)
+    global_hooks = _hooks(home / "githooks", "pre-commit")
+    (home / ".gitconfig").write_text(
+        f"[core]\n\thooksPath = {global_hooks}\n",
+        encoding="utf-8",
+    )
+
+    assert git_hooks_dir(repo, env=_isolated_git_env(home)).resolve() == global_hooks.resolve()
+    for command in (
+        "git commit --no-verify -m x",
+        "GIT_CONFIG_GLOBAL=/dev/null git commit -m x",
+    ):
+        _, out = _run_real_pre_bash(repo, home, command)
+        assert out is not None, command
+        assert out["hookSpecificOutput"]["permissionDecision"] == "deny", command
