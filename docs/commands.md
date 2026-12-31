@@ -78,7 +78,7 @@ A few commands have similar names. Keep these straight:
 
 | Command | What it does |
 |---|---|
-| `skylos done [path] [--base REF \| --session ID]` | Checks whether a branch or agent session is truly done: runs your tests itself, blocks deleted/skipped/rigged tests and silenced checks, writes a receipt (`.skylos/receipts/latest.json`). Subcommands: `done map`, `done receipt`, `done replay`. |
+| `skylos done [path] [--base REF \| --session ID]` | Runs [Done checks](./done-gate.md#checks) and your tests. Use [`done receipt`](./done/receipts.md) for results, [`done map`](./change-map.md) to review changes or [`done replay`](./regression-replay-prototype.md) to check one regression. |
 | `skylos verify [path]` | Checks source files and working Python changes for AI-code mistakes (hallucinated imports, fake packages, broken APIs) without an LLM. |
 | `skylos stack {plan,verify}` | Pins a stacked set of Git branches and verifies every layer's Done receipt in CI. |
 | `skylos agent install-hooks [--claude\|--codex\|--cursor]` | Installs agent-loop hooks that check edits, block secret reads and bad installs, block `--no-verify`, and verify on stop. |

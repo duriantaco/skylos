@@ -20,7 +20,7 @@ the buggy revision. Choose files that capture the entire behavior change you
 want to replay.
 
 If you need to run the original suite against proposed code, follow
-[Replay base tests with frozen fixtures](./done-gate.md#replay-base-tests-with-frozen-fixtures).
+[Replay base tests with frozen fixtures](./done/fixtures.md#replay-base-tests-with-frozen-fixtures).
 That separate CI example restores the base tests and their inputs and
 expected answers, including data outside `tests/`.
 

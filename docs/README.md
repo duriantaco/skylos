@@ -55,7 +55,7 @@ GitHub Pages builds the repo map from `main`. To preview your branch, run
 | Guide | What it covers |
 |---|---|
 | [Agent Hooks](./agent-hooks.md) | Real-time hooks for Claude Code, Codex, and Cursor (`skylos agent install-hooks`) |
-| [Done Gate](./done-gate.md) | Running tests and blocking test tampering, silenced checks, and shortcuts (`skylos done`) |
+| [Done gate](./done-gate.md) | [Set up tests](./done/settings.md) · [Protect fixtures](./done/fixtures.md) · [Look up a rule](./done-gate.md#checks) · [Read a receipt](./done/receipts.md) |
 | [Done Gate Benchmark](./done-gate-benchmark.md) | Measured detection rates and known limits of `skylos done` |
 | [AI Code Verification](./ai-code-verification.md) | Deterministic AI-code mistake checks with no LLM (`skylos verify`) |
 | [AI Hallucination Contracts](./ai-hallucination-contracts.md) | Project-level contracts for validating AI-written code (`skylos contract`) |
@@ -80,6 +80,7 @@ GitHub Pages builds the repo map from `main`. To preview your branch, run
 | Guide | What it covers |
 |---|---|
 | [Your First Gated PR](./first-gated-pr.md) | Step-by-step walkthrough for adding and enforcing your first Skylos PR check |
+| [Done in GitHub Actions](./done/ci.md) | Check each PR or [replay the base tests with frozen fixtures](./done/fixtures.md#replay-base-tests-with-frozen-fixtures) |
 | [CI Platforms](./ci-platforms.md) | Setup for GitHub Actions, GitLab CI, Jenkins, Bitbucket Pipelines, Azure Pipelines, and CircleCI |
 | [Risk Review](./risk-review.md) | Requiring human approval when a PR deletes tests, removes auth, or weakens CI (`skylos cicd risk-review`) |
 | [PR Impact Reporting](./pr-impact.md) | Highlighting newly unused definitions caused by a PR outside the changed lines |
