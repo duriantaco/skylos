@@ -14,8 +14,9 @@ test_command = "pytest -q"
 changed_lines_checked = "block"
 ```
 
-Need to protect test data? [Copy the `protected_paths` example](fixtures.md).
-Setting that list replaces the built-in paths.
+To protect fixtures on Skylos 5.14.0, [keep the defaults in `protected_paths`](fixtures.md#skylos-5140).
+Once all runners support [`extra_protected_paths`](fixtures.md#add-paths-without-replacing-defaults),
+you can list just the extra files.
 
 ## Which settings apply?
 

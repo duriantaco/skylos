@@ -7,6 +7,8 @@ that file can make a wrong result pass. You can **flag edits** with Done
 and [replay the original tests and data](#replay-base-tests-with-frozen-fixtures)
 in CI.
 
+[Skylos 5.14.0](#skylos-5140) · [`extra_protected_paths`](#add-paths-without-replacing-defaults)
+
 ## Skylos 5.14.0
 
 Add this to `pyproject.toml` on the trusted base branch. **`protected_paths`
@@ -26,6 +28,26 @@ Use repository-relative filenames, directory prefixes ending in `/` or globs.
 Only the first 100 entries apply. If several config files exist,
 [check which one Done reads](settings.md#which-settings-apply).
 
+## Add paths without replacing defaults
+
+**Upgrade CI first.** Skylos 5.14.0 and earlier silently ignore
+`extra_protected_paths`. Keep the [5.14.0 settings](#skylos-5140) until
+every runner supports this option.
+
+```toml
+[tool.skylos.done]
+extra_protected_paths = ["tests/fixtures/", "data/ledger.json", "golden/"]
+```
+
+Leave `protected_paths` unset to inherit current and future defaults.
+Setting it, even to `[]`, replaces them. Done appends extras to whichever
+list applies, keeping the first occurrence of each normalized path.
+Both lists accept files, directory prefixes and globs.
+
+The combined limit is 100 entries. The base list takes priority. Done
+reports truncated additions and ignores a malformed extra list without
+changing the base list.
+
 ## What SKY-A114 checks
 
 With the default policy, a matching edit blocks the change. Done leaves
@@ -42,7 +64,7 @@ The same check covers edits to `[tool.skylos]` in `pyproject.toml`,
 - Generated files under `.skylos/graph/` are excluded. Skylos scans the
   shared `.skylos/graph/notes.json` for secrets. The default `.skylos/`
   entry leaves those notes unprotected. List the file explicitly to
-  flag edits.
+  flag edits with `protected_paths` or `extra_protected_paths`.
 
 ## Replay base tests with frozen fixtures
 
@@ -69,8 +91,8 @@ golden/
 
 Remove paths your project doesn't have. List a whole directory if tests
 discover files by scanning it. Leave out production data you want to test
-at the PR revision. You can add `ci/base-test-paths.txt` to
-[`protected_paths`](#skylos-5140) to flag edits to the list itself.
+at the PR revision. To flag edits to the manifest itself, add
+`ci/base-test-paths.txt` to the protected list for your version.
 
 ### 2. Restore the files before installing
 

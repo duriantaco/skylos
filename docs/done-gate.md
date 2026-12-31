@@ -18,7 +18,7 @@ to check the last commit.
 | I want to… | Guide |
 |---|---|
 | <a name="settings"></a>Set the test command or change what blocks | [Settings on the base branch](done/settings.md) |
-| <a name="protect-fixture-files"></a>Protect fixture files outside `tests/` | [`protected_paths` example for 5.14.0](done/fixtures.md) |
+| <a name="protect-fixture-files"></a>Protect fixture files outside `tests/` | [`protected_paths` for 5.14.0](done/fixtures.md#skylos-5140) · [`extra_protected_paths`](done/fixtures.md#add-paths-without-replacing-defaults) |
 | <a name="replay-base-tests-with-frozen-fixtures"></a>Run the original tests against my change | [Replay with frozen fixtures](done/fixtures.md#replay-base-tests-with-frozen-fixtures) |
 | <a name="in-ci"></a>Check every pull request | [GitHub Actions workflow](done/ci.md) |
 | <a name="in-the-agent-loop"></a>Check an agent before it stops | [Claude Code, Codex and Cursor hooks](done/agent-hooks.md) |
