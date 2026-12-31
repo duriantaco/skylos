@@ -81,12 +81,12 @@ A few commands have similar names. Keep these straight:
 | `skylos done [path] [--base REF \| --session ID]` | Runs [Done checks](./done-gate.md#checks) and your tests. Use [`done receipt`](./done/receipts.md) for results, [`done map`](./change-map.md) to review changes or [`done replay`](./regression-replay-prototype.md) to check one regression. |
 | `skylos verify [path]` | Checks source files and working Python changes for AI-code mistakes (hallucinated imports, fake packages, broken APIs) without an LLM. |
 | `skylos stack {plan,verify}` | Pins a stacked set of Git branches and verifies every layer's Done receipt in CI. |
-| `skylos agent install-hooks [--claude\|--codex\|--cursor]` | Installs agent-loop hooks that check edits, block secret reads and bad installs, block `--no-verify`, and verify on stop. |
-| `skylos hook <event> [--client claude\|codex\|cursor]` | Entry point invoked by installed agent hooks (`session-start`, `pre-edit`, `post-edit`, `pre-read`, `pre-bash`, `post-bash`, `post-failure`, `stop`). |
-| `skylos hook recheck FILE... [--range L1:L2] \| --session` | Rechecks edited files against the post-edit blocking policy. |
-| `skylos agent harden [--print\|--write] [--offline]` | Prints or writes agent-native hardening settings (credential-file denies, sandbox, pinned MCP allowlists). |
-| `skylos agent warm-cache [path]` | Prebuilds `.skylos/cache/module-facts.json` so the first agent edit check runs fast. |
-| `skylos agent recap [PATH] [--days N]` | Summarizes what local agent hooks blocked from `.skylos/hook.log`. |
+| `skylos agent install-hooks [--claude\|--codex\|--cursor]` | [Install hooks](./hooks/install.md) for a project or user. |
+| `skylos hook <event> [--client claude\|codex\|cursor]` | Runs when an agent sends a [hook event](./hooks/protocol.md). |
+| `skylos hook recheck FILE... [--range L1:L2] \| --session` | [Check a fix](./hooks/edits.md) against the same policy as the edit hook. |
+| `skylos agent harden [--print\|--write] [--offline]` | [Preview or apply agent permissions](./hooks/config.md#harden-agent-settings). |
+| `skylos agent warm-cache [path]` | [Build the module index](./hooks/troubleshooting.md#speed-up-the-first-edit) before the first edit. |
+| `skylos agent recap [PATH] [--days N]` | Summarize blocked actions from the [hook log](./hooks/troubleshooting.md#read-the-log). |
 | `skylos agent install-standards [--enforce RULE_ID]` | Installs project coding standards as native agent skills. |
 | `skylos agent check-standards [path]` | Checks code against selected project coding standards. |
 | `skylos agent pre-commit [path]` | Runs a staged local pre-commit check for security, secrets, and quality. |

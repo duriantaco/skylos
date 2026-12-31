@@ -73,7 +73,7 @@ What each line did:
   so the committed file works on every machine; where Skylos is missing the
   hooks do nothing. Setup first checks that the `skylos` on PATH supports
   `skylos hook`, and refuses to install otherwise. See
-  [Agent-loop hooks](./agent-hooks.md).
+  [how to check the hooks](./hooks/install.md#check-the-hooks).
 - **Tests**: added `[tool.skylos.done]` to `pyproject.toml` (or to
   `skylos.toml` when the repository uses one), so the Stop hook and the PR
   check run your tests. A pytest project gets the default settings; a Vitest
