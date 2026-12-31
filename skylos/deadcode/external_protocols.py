@@ -117,7 +117,7 @@ def _class_value(value):
     return None
 
 
-def _instance_masks_download(cls):
+def _instance_masks_method(cls, name):
     if "__getattribute__" in _bindings_in(cls.body).names:
         return True
     for method in cls.body:
@@ -130,7 +130,7 @@ def _instance_masks_download(cls):
         if any(
             isinstance(node, ast.Attribute)
             and isinstance(node.ctx, (ast.Store, ast.Del))
-            and node.attr == "download"
+            and node.attr == name
             and isinstance(node.value, ast.Name)
             and node.value.id == receiver
             for node in ast.walk(method)
@@ -144,7 +144,7 @@ def _instance_masks_download(cls):
             and isinstance(node.args[0], ast.Name)
             and node.args[0].id == receiver
             and isinstance(node.args[1], ast.Constant)
-            and node.args[1].value == "download"
+            and node.args[1].value == name
             for node in ast.walk(method)
         ):
             return True
@@ -184,6 +184,10 @@ def _module_identities(definitions, tree):
 
 
 class _Collector:
+    library = "m3u8"
+    optional_imports = False
+    external_names = frozenset({"m3u8.load"})
+
     def __init__(self, definitions, imports, tree, is_package=False):
         self.locations = defaultdict(list)
         self.found = {}
@@ -239,7 +243,7 @@ class _Collector:
                 [*parts[: len(parts) - node.level + 1], *([module] if module else [])]
             )
         name = f"{module}.{alias.name}" if module else alias.name
-        if name == "m3u8.load" or name in self.imports.modules:
+        if name in self.external_names or name in self.imports.modules:
             return name
         return self.imports.exports.get(name)
 
@@ -341,7 +345,7 @@ class _Collector:
         if order is None:
             return None
         if not isinstance(client, ast.ClassDef) and any(
-            _instance_masks_download(owner)
+            _instance_masks_method(owner, "download")
             for owner in order
             if owner is not _OBJECT_BASE
         ):
@@ -474,6 +478,19 @@ class _Collector:
                         self._bind(target.id, value, bindings, observed)
                     else:
                         self._invalidate((target,), bindings, observed)
+            elif (
+                self.optional_imports
+                and isinstance(node, ast.Try)
+                and isinstance(node.body[0], ast.ImportFrom)
+            ):
+                # A successful optional import can reach calls in the try body.
+                # Its bindings do not necessarily survive the exception handler.
+                if report and any(
+                    self._import_value(node.body[0], alias) in self.external_names
+                    for alias in node.body[0].names
+                ):
+                    self._suite(node.body, dict(bindings), caller, {}, stable, True)
+                self._invalidate((node,), bindings, observed)
             elif isinstance(node, ast.If) and isinstance(node.test, ast.Constant):
                 selected = node.body if bool(node.test.value) else node.orelse
                 if not self._suite(
@@ -515,9 +532,14 @@ class _Collector:
 
 
 def find_external_protocol_callbacks(
-    definitions, parsed_files: Iterable[ParsedPythonFile], root
+    definitions,
+    parsed_files: Iterable[ParsedPythonFile],
+    root,
+    *,
+    collector_type=_Collector,
 ):
     """Return (method, caller) edges; None means actual module-level execution."""
+    library = collector_type.library
     root = Path(root).resolve()
     if root.is_file():
         root = root.parent
@@ -530,10 +552,10 @@ def find_external_protocol_callbacks(
             continue
         if not parts:
             continue
-        if root.name == "m3u8" and parts[0] == "__init__.py":
+        if root.name == library and parts[0] == "__init__.py":
             return []
         first = parts[1] if parts[0] in _SOURCE_ROOTS and len(parts) > 1 else parts[0]
-        if first in {"m3u8", "m3u8.py", "m3u8.pyi"}:
+        if first in {library, f"{library}.py", f"{library}.pyi"}:
             return []
         modules.append(module)
     active = [
@@ -541,10 +563,10 @@ def find_external_protocol_callbacks(
         for module in modules
         if any(
             isinstance(node, ast.Import)
-            and any(alias.name == "m3u8" for alias in node.names)
+            and any(alias.name.partition(".")[0] == library for alias in node.names)
             or isinstance(node, ast.ImportFrom)
             and node.level == 0
-            and node.module == "m3u8"
+            and (node.module or "").partition(".")[0] == library
             for node in ast.walk(module.tree)
         )
     ]
@@ -559,9 +581,10 @@ def find_external_protocol_callbacks(
     providers = defaultdict(list)
     for module in modules:
         path = module.path.resolve()
-        collector = _Collector(
+        collector = collector_type(
             by_file[path], imports, module.tree, path.name == "__init__.py"
         )
+        collector.path = path
         collectors[path] = collector
         if collector.module_name:
             package, _, stem = collector.module_name.rpartition(".")
@@ -584,7 +607,7 @@ def find_external_protocol_callbacks(
             )
         if collector.module_name:
             providers[collector.module_name].append((module, collector))
-    if any(name == "m3u8" or name.startswith("m3u8.") for name in providers):
+    if any(name.partition(".")[0] == library for name in providers):
         return []
     imports.modules.update(
         name for name, candidates in providers.items() if len(candidates) == 1

@@ -2264,7 +2264,7 @@
     {
       "id": "python-ipython-display-hooks",
       "path": "fixtures/python_ipython_display_hooks.py",
-      "description": "IPython and Jupyter call display methods such as _repr_html_ on the object they show, so the method and its helpers are used. Similar names and module functions are not.",
+      "description": "IPython.display.display can call _repr_html_ on the supplied object. Its helper is used. Similar names, module functions and a hook on an object passed only to print stay unused.",
       "source": {
         "repo": "https://github.com/duriantaco/skylos",
         "license": "Apache-2.0",
@@ -2283,6 +2283,7 @@
         "present": {
           "unused_functions": [
             "Invoice._repr_total",
+            "Receipt._repr_png_",
             "_repr_markdown_"
           ]
         }

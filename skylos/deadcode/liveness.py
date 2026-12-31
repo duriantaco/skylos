@@ -33,6 +33,7 @@ from skylos.deadcode.string_references import (
 )
 from skylos.deadcode.framework_liveness import find_framework_entrypoint_targets
 from skylos.deadcode.external_protocols import find_external_protocol_callbacks
+from skylos.deadcode.ipython_protocol import ipython_callbacks, mark_hook_bindings
 from skylos.deadcode.robot_framework_liveness import find_robot_framework_targets
 from skylos.deadcode.unittest_liveness import find_unittest_entrypoint_targets
 from skylos.deadcode.django_signal_liveness import find_django_signal_targets
@@ -113,6 +114,7 @@ class LivenessRescue:
 class LivenessReport:
     rescued: list[LivenessRescue] = field(default_factory=list)
     entrypoint_hints: dict[tuple[str, int, str], str] = field(default_factory=dict)
+    ipython_hooks: list = field(default_factory=list, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         rescued_items: list[dict[str, Any]] = []
@@ -157,6 +159,7 @@ def apply_dead_code_liveness(
     )
     start_phase(progress_callback, "property and protocol liveness")
     classify_property_descriptors(definitions, parsed_files, module_names)
+    report.ipython_hooks = ipython_callbacks(definitions, parsed_files, root)
     docs_text = _read_public_docs(root)
 
     classes: dict[str, Any] = {}
@@ -270,6 +273,8 @@ def apply_external_protocol_liveness(definitions, project_root, files, report) -
     root = Path(project_root).resolve()
     parsed = parse_python_files(_python_files(root, files))
     callbacks = find_external_protocol_callbacks(definitions, parsed, root)
+    hooks = report.ipython_hooks
+    callbacks.extend((hook.method, caller) for hook, caller in hooks)
     dynamic_calls = set()
     for target, caller, dynamic in mixin_callbacks(definitions, root):
         callbacks.append((target, caller))
@@ -399,6 +404,7 @@ def apply_external_protocol_liveness(definitions, project_root, files, report) -
         proven.update(seeds)
         for target in new_plugins:
             _mark(target, "literal_plugin_registry", report)
+    mark_hook_bindings(definitions, hooks, reached, survivors)
     for target, caller in callbacks:
         if id(target) in reached and (
             caller is None or id(caller) in survivors or id(caller) in reached

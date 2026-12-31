@@ -22,7 +22,7 @@ except ImportError:
     _fast_discover = None
 
 from skylos.visitors.base import (
-    IMPLICIT_METHODS,
+    IMPLICIT_DUNDERS,
     Visitor,
 )
 from skylos.visitors.stdlib_callbacks import HTML_PARSER_CALLBACKS, HTTP_HANDLER_CALLBACKS
@@ -3042,7 +3042,7 @@ def _is_killable_transitive_def(defn, all_defs: dict) -> bool:
     if defn.type in ("function", "method", "class", "type"):
         return not (
             _is_withheld_python_method(defn)
-            or (defn.type == "method" and defn.simple_name in IMPLICIT_METHODS)
+            or (defn.type == "method" and defn.simple_name in IMPLICIT_DUNDERS)
         )
     if (
         not _is_python_source_file(defn.filename)
@@ -4458,7 +4458,7 @@ class Skylos:
     ) -> bool:
         is_dunder = (
             caller_defn.type == "method"
-            and caller_defn.simple_name in IMPLICIT_METHODS
+            and caller_defn.simple_name in IMPLICIT_DUNDERS
         )
         if not is_dunder:
             return getattr(caller_defn, "confidence", 0) <= 0
@@ -5380,11 +5380,17 @@ class Skylos:
                 return
             from skylos.deadcode.reachability import analyze_python_reachability
 
+            liveness = getattr(self, "_dead_code_liveness_report", None)
             report = analyze_python_reachability(
                 self.defs,
                 files,
                 self._project_root,
                 module_names=module_names,
+                display_sites={
+                    hook.display_site
+                    for hook, _ in getattr(liveness, "ipython_hooks", ())
+                    if hook.display_site is not None
+                },
                 ignored_load_sites=getattr(
                     getattr(self, "_fastapi_liveness_report", None),
                     "registration_argument_sites",
