@@ -88,4 +88,4 @@ Markdown instructions such as naming preferences or required tests remain
 guidance unless a separate tool checks them. The JSON policy selects only
 built-in quality rules; it does not execute commands from the Markdown file.
 
-See [agent-loop hooks](./agent-hooks.md) for hook installation and behavior.
+See [Install agent hooks](./hooks/install.md) and [Fix a blocked edit](./hooks/edits.md).

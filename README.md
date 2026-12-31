@@ -132,9 +132,9 @@ Use the [Skylos plugin](./plugins/skylos/README.md) with Claude Code, Codex
 or Antigravity to scan a project, review a diff or run the Done check.
 Installing the plugin leaves automatic hooks off.
 
-Stop coding agents from breaking things **while they work** and **before they claim "done"**:
-
 ### Real-time agent hooks
+
+[Agent hooks](./docs/agent-hooks.md) check edits, secret reads, package installs and Git commands while your agent works. Choose the command for your agent. If you use Claude Code `/steward`, [set up PR watches first](./docs/hooks/install.md#claude-code-pr-watches).
 
 ```bash
 skylos agent install-hooks            # Claude Code
@@ -142,13 +142,9 @@ skylos agent install-hooks --codex    # Codex
 skylos agent install-hooks --cursor   # Cursor
 ```
 
-- **After each edit:** checks changed lines for security bugs, secrets, and AI-code mistakes.
-- **Before a file read:** blocks reading files containing hard-coded secrets.
-- **Before a package install** (`pip`, `uv`, `npm`, `pnpm`, `bun`, `go`, ...): blocks fake or typosquatted packages.
-- **Before a git command:** blocks `--no-verify` and git-hook bypasses.
-- **At stop:** blocks "done" while issues introduced by the agent are still open.
+Run `skylos doctor` to [check the installation](./docs/hooks/install.md#check-the-hooks). In Codex, trust the entries in `/hooks`.
 
-Review what hooks caught with `skylos agent recap`, harden agent permissions with `skylos agent harden`, or expose Skylos tools via `skylos mcp`. See [Agent Hooks](./docs/agent-hooks.md).
+[Fix a blocked edit](./docs/hooks/edits.md) · [Review a blocked install](./docs/hooks/packages.md) · [Harden agent settings](./docs/hooks/config.md#harden-agent-settings) · [Troubleshoot hooks](./docs/hooks/troubleshooting.md)
 
 ### Verify the agent is really done
 
