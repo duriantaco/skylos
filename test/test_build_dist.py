@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import subprocess
 import struct
 import sys
 import tarfile
@@ -27,6 +28,7 @@ def _load(name):
 
 bgw = _load("build_go_wheels")
 bd = _load("build_dist")
+dcs = _load("dist_check_scope")
 
 
 # Minimal executable headers for each GOOS/GOARCH the release builds.
@@ -273,3 +275,139 @@ def test_dist_check_passes_the_skylos_actions_audit():
 
     path = REPO / ".github" / "workflows" / "dist-check.yml"
     assert scan_github_actions_file(str(path), root=str(REPO)) == []
+
+
+def test_dist_check_gates_cross_os_install_via_scope_helper():
+    workflow = _workflow("dist-check.yml")
+    build = workflow["jobs"]["build"]
+    install = workflow["jobs"]["install"]
+
+    assert build["outputs"]["cross_os_install"] == "${{ steps.scope.outputs.cross_os_install }}"
+    assert install["if"] == "needs.build.outputs.cross_os_install == 'true'"
+    checkout = build["steps"][0]
+    assert checkout["with"]["fetch-depth"] == 0
+
+    scope_step = next(step for step in build["steps"] if step.get("id") == "scope")
+    assert scope_step["env"] == {
+        "EVENT_NAME": "${{ github.event_name }}",
+        "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
+    }
+    assert "python tools/release/dist_check_scope.py" in scope_step["run"]
+
+    upload_step = next(
+        step for step in build["steps"] if step.get("name") == "Keep the built dist for the install jobs"
+    )
+    assert upload_step["if"] == "steps.scope.outputs.cross_os_install == 'true'"
+
+
+def _git(repo: Path, *args: str) -> str:
+    completed = subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return completed.stdout.strip()
+
+
+def _init_release_repo(tmp_path: Path) -> tuple[Path, str]:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "user.email", "test@example.com")
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "skylos"\nversion = "5.14.0"\ndependencies = ["click>=8"]\n',
+        encoding="utf-8",
+    )
+    manifest = repo / "tools" / "release" / ".release-please-manifest.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text('{".": "5.14.0"}\n', encoding="utf-8")
+    (repo / "CHANGELOG.md").write_text("# Changelog\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "initial")
+    return repo, _git(repo, "rev-parse", "HEAD")
+
+
+def test_dist_check_scope_skips_cross_os_install_for_pure_version_bump(tmp_path):
+    repo, base_sha = _init_release_repo(tmp_path)
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "skylos"\nversion = "5.14.1"\ndependencies = ["click>=8"]\n',
+        encoding="utf-8",
+    )
+    (repo / "tools" / "release" / ".release-please-manifest.json").write_text(
+        '{".": "5.14.1"}\n',
+        encoding="utf-8",
+    )
+    (repo / "CHANGELOG.md").write_text("# Changelog\n\n## 5.14.1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "chore(main): release 5.14.1")
+
+    required, _ = dcs.evaluate_repo(repo, "pull_request", base_sha)
+    assert required is False
+
+    output_file = tmp_path / "github_output.txt"
+    assert (
+        dcs.main(
+            [
+                "--event",
+                "pull_request",
+                "--base",
+                base_sha,
+                "--repo",
+                str(repo),
+                "--github-output",
+                str(output_file),
+            ]
+        )
+        == 0
+    )
+    assert output_file.read_text(encoding="utf-8") == "cross_os_install=false\n"
+
+
+def test_dist_check_scope_runs_cross_os_install_for_dependency_change(tmp_path):
+    repo, base_sha = _init_release_repo(tmp_path)
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "skylos"\nversion = "5.14.1"\ndependencies = ["click>=9"]\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "chore: bump click")
+
+    required, reason = dcs.evaluate_repo(repo, "pull_request", base_sha)
+    assert required is True
+    assert "pyproject.toml" in reason
+
+
+def test_dist_check_scope_runs_cross_os_install_for_go_or_release_script_change(tmp_path):
+    repo, base_sha = _init_release_repo(tmp_path)
+    go_file = repo / "skylos" / "engines" / "go" / "main.go"
+    go_file.parent.mkdir(parents=True)
+    go_file.write_text("package main\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "fix: go engine")
+
+    required, reason = dcs.evaluate_repo(repo, "pull_request", base_sha)
+    assert required is True
+    assert "skylos/engines/go/main.go" in reason
+
+
+def test_dist_check_scope_fails_closed_on_dispatch_or_invalid_base(tmp_path):
+    repo, base_sha = _init_release_repo(tmp_path)
+    assert dcs.evaluate_repo(repo, "workflow_dispatch", "")[0] is True
+    assert dcs.evaluate_repo(repo, "pull_request", "not-a-sha")[0] is True
+    assert dcs.evaluate_repo(repo, "pull_request", "0" * 40)[0] is True
+    # No diff at all also fails closed.
+    assert dcs.evaluate_repo(repo, "pull_request", base_sha)[0] is True
+
+
+def test_dist_check_scope_fails_closed_on_manifest_key_change():
+    required, reason = dcs.needs_cross_os_install(
+        ["tools/release/.release-please-manifest.json"],
+        lambda ref, _path: '{".": "5.14.0"}' if ref == "base" else '{".": "5.14.1", "extra": "1.0.0"}',
+        "base",
+    )
+    assert required is True
+    assert "manifest" in reason
