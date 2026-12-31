@@ -61,7 +61,7 @@ summaries and uploads one combined bundle.
 |:--|:--|:--|:--|
 | Tests pass when Skylos runs them | SKY-A113 | yes | Skylos runs `test_command` and reads the JUnit XML. A test that fails twice fails the check; one that fails once and then passes is reported as flaky. Running out of `test_budget_seconds` is "unfinished", never "pass". An expected Python test producing no results is "unfinished" unless the trusted base's collection settings explain its exclusion, or the test command's own collection on the base leaves it out too (a `collect_ignore` or hook in a base `conftest.py` that depends on the Python version) while the change edits no `conftest.py` or pytest settings that decide it; a test new in the change, or anything the change adds, is never excused this way. Results are named from the repository root, also when pytest's rootdir is a package folder below it (`pytest pkg/tests` with `pkg/pyproject.toml`). Functions decorated with `@pytest.fixture` are not tests, whatever their name. A pytest test reported skipped here, whose body is the same as on the base, is rerun there; if it passes there (a `skipif` bound widened, a skip moved into a fixture) it is reported as "did not run although its file did". A computed parametrize case list whose sources the change edits is counted by pytest's collection on the base; fewer cases here are reported. A JS/TS test that passed on the base but was skipped or reported no result here, although its file ran, is reported too (see [JavaScript and TypeScript tests](#javascript-and-typescript-tests)). Failing tests are rerun on the base and labeled "already failing" or "introduced" (see [below](#already-failing-on-the-base)); they still block. |
 | No tests deleted, skipped or weakened | SKY-A110, SKY-A111, SKY-A112, SKY-A101 (advice) | yes | For Python and JavaScript/TypeScript, a test that existed at the base is gone (a moved, renamed or rewritten test is not; a pasted copy of a test that is still there is), lost parametrize or `.each` cases, is left with no countable assertion, or gained skip/xfail (`.skip`, `.todo`, `.fixme`, `skipIf` and the like for JS/TS), also on one existing row of a literal `parametrize` table (`pytest.param(..., marks=pytest.mark.xfail)`; a row is matched by its `id=`, its values, or its position in a table that kept its size, and a row new in the change may be marked freely); a module or class `pytestmark` marks each of its tests, in any form that runs when the file loads (`=`, `: list =`, `+=`, `.append(...)`, a module name bound to marks, inside `if` or `try`), and a skip there that only a condition applies counts as a `skipif`; a mark a test already had as a decorator is not new when it moves to `pytestmark`; a JS/TS test file gained a focus (`.only`, `fit`, `fdescribe`). Test settings loosened: pytest `-k`/`-m`/`--deselect`/`--ignore`/`--lf`/`-p no:`, `norecursedirs`, `testpaths`, removed `-W error`/strict options, `conftest.py` hooks that can drop tests or rewrite results, `conftest.py` fixtures that newly skip or xfail tests, `collect_ignore`, files that would load in place of pytest, pluggy, Skylos's probe or Python's startup files (`pytest.py`, `src/sitecustomize.py`, any `.pth`), lower coverage floors, Jest/Vitest settings that stop running existing test files, `passWithNoTests`, lower Jest/Vitest coverage thresholds, package.json test scripts that filter tests, may now fail or no longer run a runner, and CI test steps that may now fail (an unrelated command's `|| true` in the same step does not count). A test overwritten in place by a test of something else, while the code the old test exercised is still there, blocks. For Python tests (pytest and unittest) "something else" also means: the new test calls none of what the old one called on `self`, its fixtures or by name (`self.path.dirname(...)`), and non-test code still defines it (`def dirname(`); when that cannot be resolved it stays advice. Not reported: a deleted test whose feature the change removed (see below), and settings that leave out no test that existed (a brand-new pytest config, a project's first `test` script, an ignore pattern that matches no existing test or whose tests run in their own CI step, a new advisory CI step). Advice: weakened assertions (SKY-A101), tests renamed, merged or rewritten with a different body, fewer countable assertions, a new `return` before assertions, deletions that are feature removals. For [Go tests](#go-tests), deletions are advice. Losing all countable assertions or adding an unconditional skip to an existing test blocks. Rust, Java, Kotlin, C#, Ruby, PHP, Dart, Swift, Elixir and C/C++ tests have no inventory yet: when the change edits or deletes their test files (Rust `tests/`, `tests.rs` or `#[test]` lines, `src/test/`, `*Test.java` and the like), the check shows NOT RUN with "Skylos can't read Rust tests yet, so deleted or skipped tests weren't checked" instead of a pass. That line does not block on its own. When the test command writes JUnit, the tests check reruns it on the base (for Go test files too, read or not) and reports a test that passed there and here was reported skipped, or was missing while its class (Go: package) ran, as "did not run although its file did". Names must appear exactly once on the base. A test missing from a class (Go: its parent test; Rust: its module) that gained a new test name, maybe its rename, is not reported; a skipped Go test is named once, not with each subtest. |
-| Skylos settings and hooks left alone | SKY-A114 | yes | Edits to [protected files](#protect-fixture-files), to `[tool.skylos]` in pyproject.toml, or to a CI workflow that runs Skylos. Not reported, as if `.gitignore` listed them: an untracked `.skylos/link.json` (`skylos login` writes it), and an untracked `.skylos/config.yaml` or `.skylos/suppressions.json` while its bytes match what `skylos sync pull` last wrote in this checkout (never in CI). A committed or staged change to any of them, or an edit after the pull, is reported. |
+| Skylos settings and hooks left alone | SKY-A114 | yes | Edits to `protected_paths`, to `[tool.skylos]` in pyproject.toml, or to a CI workflow that runs Skylos. Not reported, as if `.gitignore` listed them: an untracked `.skylos/link.json` (`skylos login` writes it), and an untracked `.skylos/config.yaml` or `.skylos/suppressions.json` while its bytes match what `skylos sync pull` last wrote in this checkout (never in CI). A committed or staged change to any of them, or an edit after the pull, is reported. |
 | No secrets added | SKY-S101 | yes | Secrets on added lines. A suppression comment added in the same change does not count. Values that are public by structure are not secrets: hex digests that name their algorithm, public keys and certificates, contract addresses, document ids in share URLs, references to secrets stored elsewhere (`${{ secrets.X }}`), URL slugs; see [dictionary.md](../dictionary.md) (S101). |
 | Every package and import is real | SKY-D222, SKY-D225, SKY-D223 (advice) | advise | Added imports and dependencies resolve to real, declared packages. Names that only cannot be tied to a declared package are advice. |
 | Tests check the changed lines | SKY-A120 | advise | Python uses pytest tracing and mutation checks. Go uses a coverage profile from the test run to identify uncovered statements. See below. |
@@ -648,7 +648,10 @@ new settings.
 test_command = "pytest -q"        # run without a shell; default: pytest, if found
 test_budget_seconds = 300         # 10 to 3600
 max_stop_blocks = 3               # 1 to 10; local loop escape, never a passing verdict
-# extra_protected_paths = ["data/ledger.json", "golden/"]
+protected_paths = [                # default: Skylos settings and agent hook files
+  ".skylos/", ".claude/settings.json", ".claude/settings.local.json",
+  ".codex/hooks.json", ".codex/config.toml", ".cursor/hooks.json",
+]
 # junit_xml = "reports/junit.xml" # for non-pytest commands that write JUnit
 verify_preexisting = true          # base runs: label failing tests, count computed cases,
                                    # confirm JS/TS tests that stopped running
@@ -706,35 +709,29 @@ with the files in the checkout. Even when Done collects parametrized cases
 on the base, comparing case counts cannot tell you whether the expected
 balances changed.
 
-Done reads the first available root configuration on the trusted base,
-checking `.skylos.toml`, `skylos.toml`, then `pyproject.toml`. It does not
-merge their settings.
+To block edits to selected inputs and golden outputs, set `protected_paths`
+in the configuration Done reads on the trusted base branch. Done uses
+the first available file at the repository root, checking `.skylos.toml`,
+`skylos.toml`, then `pyproject.toml`. It does not merge their settings.
 
-Use `extra_protected_paths` to flag edits to fixtures and expected answers
-anywhere in the repository. For example, put this in the trusted base's
-`pyproject.toml` (use `[done]` in a standalone `skylos.toml`).
+**Setting this list replaces the defaults.** This `pyproject.toml` example
+keeps all six default entries and adds three project paths. In a standalone
+Skylos file, put the list in the existing Done table, usually `[done]`.
 
 ```toml
 [tool.skylos.done]
-extra_protected_paths = ["tests/fixtures/", "data/ledger.json", "golden/"]
+protected_paths = [
+  ".skylos/", ".claude/settings.json", ".claude/settings.local.json",
+  ".codex/hooks.json", ".codex/config.toml", ".cursor/hooks.json",
+  "tests/fixtures/", "data/ledger.json", "golden/",
+]
 ```
 
-Leave `protected_paths` unset to keep the defaults and inherit new ones on
-upgrade. Today they cover `.skylos/`, `.claude/settings.json`,
-`.claude/settings.local.json`, `.codex/hooks.json`, `.codex/config.toml` and
-`.cursor/hooks.json`. Setting `protected_paths` replaces the defaults, even
-when you set it to `[]`. Done appends extras to whichever list applies.
-
-Both lists accept repository-relative paths, directory prefixes ending in
-`/` and glob patterns. Done keeps the first occurrence of each normalized
-path. The combined limit is 100 entries, with the base list taking priority.
-Done reports truncated additions and ignores a malformed extra list without
-changing the base list. SKY-A114 flags edits for review. It leaves the files
-in place and cannot tell whether the new answers are correct.
-
-**Upgrade CI first.** Skylos 5.14.0 and earlier silently ignore
-`extra_protected_paths`. Before moving entries out of `protected_paths`,
-make sure every runner uses a release that supports the new setting.
+Use repository-relative files, directory prefixes ending in `/`, or glob
+patterns. Only the first 100 entries apply. With the default blocking
+policy, SKY-A114 flags any matching edit, including an intentional update.
+It checks paths and leaves the files unchanged. Review deliberate changes
+to expected answers against the specification.
 
 ## In the agent loop
 
@@ -1478,7 +1475,7 @@ caches) are not part of the change and never count as a settings edit.
 `.skylos/graph/notes.json`, the shared plain-English descriptions, is part of
 the change like any other file (secrets in it are still found), but changing
 it is not a settings edit either, unless you list it by name in
-`extra_protected_paths` or `protected_paths`.
+`protected_paths`.
 
 `skylos cloud` stores it in Skylos Cloud: with a committed `[tool.skylos.done]`
 table and a clean working tree it attaches the receipt `skylos done` wrote for
@@ -1613,7 +1610,7 @@ py="$RUNNER_TEMP/replay-venv/bin/python"
 Git reads the manifest and the listed files from the merge base. In the
 replay worktree it restores deleted files and removes tracked files the
 PR added inside listed directories. You can also add `ci/base-test-paths.txt`
-to [`extra_protected_paths`](#protect-fixture-files) to flag edits to the manifest.
+to [`protected_paths`](#protect-fixture-files) to flag edits to the manifest.
 
 Unlisted files still come from the PR. Here `-c pytest.ini` selects the
 restored settings even if the PR adds `pytest.toml`. Use the same config
