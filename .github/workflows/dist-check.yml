@@ -28,15 +28,29 @@ jobs:
     name: build sdist and wheels
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      cross_os_install: ${{ steps.scope.outputs.cross_os_install }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
           python-version: "3.12"
+
+      - name: Check whether cross-OS wheel install is needed
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python tools/release/dist_check_scope.py \
+            --event "$EVENT_NAME" \
+            --base "$BASE_SHA" \
+            --github-output "$GITHUB_OUTPUT"
 
       - name: Install build tools
         run: |
@@ -66,6 +80,7 @@ jobs:
         run: python tools/release/artifact_sbom.py --out-dir release-sboms dist/*.whl dist/*.tar.gz
 
       - name: Keep the built dist for the install jobs
+        if: steps.scope.outputs.cross_os_install == 'true'
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: dist-check
@@ -76,6 +91,7 @@ jobs:
   install:
     name: install on ${{ matrix.os }}
     needs: build
+    if: needs.build.outputs.cross_os_install == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
