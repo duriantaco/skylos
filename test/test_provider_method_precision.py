@@ -402,6 +402,35 @@ def retired_shell():
     assert "app.App.make_shell_context" not in _rescued(result)
 
 
+def test_unresolved_proxy_call_does_not_rescue_a_private_method(tmp_path):
+    unused, _ = _scan(
+        tmp_path,
+        {
+            "app.py": """
+class Worker:
+    def _warm_cache(self):
+        return {}
+
+class _Idle:
+    def _warm_cache(self):
+        return {}
+
+worker = Worker()
+""",
+            "commands.py": """
+class Proxy:
+    pass
+
+current_app = Proxy()
+RESULT = current_app._warm_cache()
+""",
+        },
+        80,
+        False,
+    )
+    assert "app.Worker._warm_cache" in unused
+
+
 @pytest.mark.parametrize("confidence", [0, 80])
 @pytest.mark.parametrize("grep_verify", [False, True])
 def test_known_current_app_receiver_cannot_credit_an_unrelated_class(
@@ -535,3 +564,241 @@ def make_provider():
         False,
     )
     assert ("provider.Provider.inspect_payload" in _rescued(result)) is consumed
+
+
+INHERITED_SAME_NAME = """
+class CsvSource:
+    def {name}(self):
+        return ["row"]
+
+
+class ApiSource:
+    def {name}(self):
+        return ["page"]
+
+    def retry_count(self):
+        return 0
+
+
+class CsvImport(CsvSource):
+    def run(self):
+        return self.{name}()
+
+
+class ApiImport(ApiSource):
+    def run(self):
+        return self.{name}()
+"""
+
+
+@pytest.mark.parametrize("name", ["read", "_read"])
+def test_inherited_call_reaches_the_method_of_its_own_base(tmp_path, name):
+    source = INHERITED_SAME_NAME.format(name=name)
+    unused, _ = _scan(
+        tmp_path,
+        {"app.py": source + "\nprint(CsvImport().run(), ApiImport().run())\n"},
+        80,
+        False,
+    )
+    assert unused == {"app.ApiSource.retry_count"}
+
+
+def test_inherited_private_call_does_not_consume_the_other_base(tmp_path):
+    source = INHERITED_SAME_NAME.format(name="_read")
+    unused, _ = _scan(
+        tmp_path,
+        {"app.py": source + "\nprint(CsvImport().run(), ApiImport)\n"},
+        80,
+        False,
+    )
+    assert "app.CsvSource._read" not in unused
+    assert "app.ApiSource._read" in unused
+
+
+def test_overridden_private_method_of_the_base_stays_reported(tmp_path):
+    source = INHERITED_SAME_NAME.format(name="_read")
+    override = "    def _read(self):\n        return ['cached']\n"
+    unused, _ = _scan(
+        tmp_path,
+        {
+            "app.py": source
+            + override
+            + "\nprint(CsvImport().run(), ApiImport().run())\n"
+        },
+        80,
+        False,
+    )
+    assert "app.ApiSource._read" in unused
+    assert "app.ApiImport._read" not in unused
+
+
+def test_mangled_call_does_not_reach_the_inherited_method(tmp_path):
+    source = INHERITED_SAME_NAME.format(name="__read")
+    unused, _ = _scan(
+        tmp_path,
+        {"app.py": source + "\nprint(CsvImport().run(), ApiImport().run())\n"},
+        80,
+        False,
+    )
+    assert {"app.CsvSource.__read", "app.ApiSource.__read"} <= unused
+
+
+def test_unreachable_mangled_base_method_does_not_rescue_private_callees(tmp_path):
+    unused, result = _scan(
+        tmp_path,
+        {
+            "app.py": """
+class CsvSource:
+    def __read(self):
+        return self._secret()
+
+    def _secret(self):
+        return 1
+
+
+class ApiSource:
+    def __read(self):
+        return 2
+
+    def _secret(self):
+        return 3
+
+
+class CsvImport(CsvSource):
+    def run(self):
+        return self.__read()
+
+
+class ApiImport(ApiSource):
+    def run(self):
+        return self.__read()
+
+
+print(CsvImport().run(), ApiImport().run())
+""",
+        },
+        80,
+        False,
+    )
+    assert "app.CsvSource._secret" in unused
+    assert "app.ApiSource._secret" in unused
+    assert "app.CsvSource._secret" not in _rescued(result)
+
+
+@pytest.mark.parametrize("grep_verify", [False, True])
+def test_external_mangled_call_does_not_rescue_private_callees(tmp_path, grep_verify):
+    unused, result = _scan(
+        tmp_path,
+        {
+            "app.py": """
+class First:
+    def __read(self):
+        return self._secret()
+
+    def _secret(self):
+        return 1
+
+
+class Second:
+    def __read(self):
+        return 2
+
+    def _secret(self):
+        return 3
+
+
+First().__read()
+print(Second())
+""",
+        },
+        80,
+        grep_verify,
+    )
+    assert "app.First._secret" not in _rescued(result)
+    assert {"app.First.__read", "app.First._secret"} <= unused
+
+
+def test_inherited_method_mangles_to_its_defining_class_without_subclass_collision(
+    tmp_path,
+):
+    unused, result = _scan(
+        tmp_path,
+        {
+            "app.py": """
+class Base:
+    def run(self):
+        return self.__step()
+
+    def __step(self):
+        return self._from_base()
+
+    def _from_base(self):
+        return 1
+
+
+class Other:
+    def _from_base(self):
+        return 2
+
+    def _from_sub(self):
+        return 3
+
+
+class Sub(Base):
+    def __step(self):
+        return self._from_sub()
+
+    def _from_sub(self):
+        return 4
+
+
+print(Sub().run(), Other())
+""",
+        },
+        80,
+        False,
+    )
+    assert "app.Base._from_base" not in unused
+    assert "app.Base._from_base" in _rescued(result)
+    assert "app.Sub._from_sub" not in _rescued(result)
+    assert "app.Other._from_base" not in _rescued(result)
+    assert "app.Other._from_sub" not in _rescued(result)
+
+
+def test_rebound_inherited_private_method_is_not_rescued(tmp_path):
+    unused, result = _scan(
+        tmp_path,
+        {
+            "app.py": """
+class Base:
+    def _load(self):
+        return 1
+
+
+class Other:
+    def _load(self):
+        return 2
+
+
+class Sub(Base):
+    def __init__(self):
+        self._load = lambda: 99
+
+    def run(self):
+        return self._load()
+
+
+print(Sub().run(), Other())
+""",
+        },
+        80,
+        False,
+    )
+    assert "app.Sub.run" not in unused
+    assert "app.Base._load" not in _rescued(result)
+    assert "app.Other._load" not in _rescued(result)
+    entries = {
+        row["qualified_name"]: row["classification"]
+        for row in result["dead_code_evidence"]["symbols"]
+    }
+    assert entries["app.Base._load"] == "likely_dead"

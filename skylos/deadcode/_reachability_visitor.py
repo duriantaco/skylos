@@ -501,6 +501,26 @@ class SourceVisitor(ast.NodeVisitor):
             ):
                 self._protect_binding(binding)
 
+    def _mismatched_private_method(self, class_key: str, name: str) -> str | None:
+        """A missing lookup cannot call a declaration bound under a different key."""
+        if not name.startswith("__") or name.endswith("__"):
+            return None
+        info = self.index.classes.get(class_key)
+        if info is None:
+            return None
+        declared = namespace_name(info.node.name, name)
+        if declared == name or declared == namespace_name(
+            getattr(self.local, "class_name", ""), name
+        ):
+            return None
+        key = info.methods.get(declared)
+        if key is None:
+            return None
+        candidate = self.index.candidates.get(key)
+        if candidate is not None and candidate.simple_name == name:
+            return key
+        return None
+
     def _visit_attribute_load(
         self, node: ast.Attribute, base: Binding | None
     ) -> None:
@@ -510,6 +530,9 @@ class SourceVisitor(ast.NodeVisitor):
         missing_plain_instance_attr = (
             binding is None and base is not None and base[0] == INSTANCE_BINDING
         )
+        excluded_target = None
+        if missing_plain_instance_attr and base is not None and self.proven_context:
+            excluded_target = self._mismatched_private_method(base[1], node.attr)
         self.graph.record(
             self.index,
             self.module,
@@ -519,6 +542,7 @@ class SourceVisitor(ast.NodeVisitor):
             owner=self.owner,
             protect_unresolved=not missing_plain_instance_attr,
             proven=self.proven_context,
+            excluded_target=excluded_target,
         )
         if missing_plain_instance_attr and base is not None:
             subclass_targets = self.index.subclass_methods(base[1], node.attr)

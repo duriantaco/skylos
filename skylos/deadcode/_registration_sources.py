@@ -1,8 +1,10 @@
 """Lazy source indexes and lexical bindings used by registration receivers."""
 
 from __future__ import annotations
+
 import ast
 from pathlib import Path
+
 from skylos.deadcode._reachability_bindings import argument_nodes, bound_names
 from skylos.deadcode._registration_common import _FUNCTION_NODES, _resolved
 
@@ -80,9 +82,12 @@ class _RegistrationSourceIndex:
         child = node
         current = self.parents.get(node)
         while current is not None:
-            if isinstance(current, (ast.Module, ast.ClassDef, *_FUNCTION_NODES)):
-                if not isinstance(current, _FUNCTION_NODES) or child in current.body:
-                    return current
+            # Bases, decorators and defaults belong to the surrounding scope.
+            if isinstance(current, ast.Module) or (
+                isinstance(child, ast.stmt)
+                and isinstance(current, (ast.ClassDef, *_FUNCTION_NODES))
+            ):
+                return current
             child = current
             current = self.parents.get(current)
         return None

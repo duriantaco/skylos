@@ -1,9 +1,11 @@
 """Shared syntax and import helpers for static registration evidence."""
 
 from __future__ import annotations
+
 import ast
 from pathlib import Path
-from skylos.deadcode._reachability_bindings import default_expressions
+
+from skylos.deadcode._reachability_bindings import default_expressions, namespace_name
 
 _FUNCTION_NODES = (ast.FunctionDef, ast.AsyncFunctionDef)
 
@@ -106,7 +108,12 @@ def _import_aliases(
 
 
 def _decorator_reference(
-    decorator: ast.AST, names: dict[str, str], modules: dict[str, str], module: str
+    decorator: ast.AST,
+    names: dict[str, str],
+    modules: dict[str, str],
+    module: str,
+    *,
+    owner_name: str = "",
 ) -> tuple[str, str | None]:
     """(leaf name, qualified name if resolvable) for a decorator expression."""
     node = decorator
@@ -122,13 +129,13 @@ def _decorator_reference(
         parts = []
         current: ast.AST = node
         while isinstance(current, ast.Attribute):
-            parts.append(current.attr)
+            parts.append(namespace_name(owner_name, current.attr))
             current = current.value
         if isinstance(current, ast.Name):
             root = modules.get(current.id) or names.get(current.id)
             if root:
-                return node.attr, ".".join([root, *reversed(parts)])
-        return node.attr, None
+                return parts[0], ".".join([root, *reversed(parts)])
+        return parts[0], None
     return "", None
 
 
