@@ -7,8 +7,8 @@ gate:
   full: not_run
   note: >-
     Only `skylos done` runs this rule, in its `gate_tampering` check. That
-    check blocks by default, and every SKY-A114 finding fails the done
-    verdict. Set `gate_tampering` under `[tool.skylos.done.checks]` in the
+    check blocks by default. In that mode every SKY-A114 finding fails the
+    Done verdict. Set `gate_tampering` under `[tool.skylos.done.checks]` in the
     base commit's `pyproject.toml` to change that.
 run_with: >-
   `skylos done` after a change (default base `HEAD`, so uncommitted edits),
@@ -21,17 +21,16 @@ verify:
     hand with `skylos done --no-tests`.
 
 what_it_is: >-
-  This rule reports a change to the settings or hooks that decide what
-  Skylos checks: the `[tool.skylos]` tables in `pyproject.toml`, a
-  `skylos.toml` file, anything under `.skylos/`, the agent hook settings
-  that run Skylos, and a GitHub workflow that runs Skylos. `skylos done`
-  reports the change so a person approves it.
+  This rule reports edits to Skylos settings, workflows that run Skylos
+  and files listed in `protected_paths`. The default list covers Skylos
+  settings and agent hooks. You can also protect test inputs and expected
+  outputs anywhere in the repository.
 
 why_it_matters: >-
-  An agent that cannot pass the gate can raise a limit, add a rule to
-  `ignore`, or delete the hook that runs the check, and the next run
-  passes. The settings are read from the base commit for this reason, and
-  this rule makes the edit itself visible.
+  An agent can raise a limit, ignore a rule or delete the hook that runs
+  a check. An unchanged test can also pass because someone edited a file
+  containing the expected answer. Skylos uses the base commit's settings
+  to flag these edits for review.
 
 flagged_example:
   language: toml
@@ -153,9 +152,16 @@ how_skylos_decides:
     Reports any changed, added, removed or renamed file that matches
     `protected_paths`. The default list is `.skylos/`,
     `.claude/settings.json`, `.claude/settings.local.json`,
-    `.codex/hooks.json`, `.codex/config.toml` and `.cursor/hooks.json`; a
-    pattern ending in `/` covers a folder, and `*` patterns work. The list
-    comes from `[tool.skylos.done]` in the base commit.
+    `.codex/hooks.json`, `.codex/config.toml` and `.cursor/hooks.json`.
+    A pattern ending in `/` covers a folder. Glob patterns also work.
+  - >-
+    Done reads the first available root file on the base branch, checking
+    `.skylos.toml`, `skylos.toml`, then `pyproject.toml`. Put
+    `protected_paths` in that file's Done table. The list replaces the
+    defaults. Keep the six entries above when adding paths
+    such as `tests/fixtures/`, `data/ledger.json` or `golden/`. Only the
+    first 100 entries apply. Skylos reports matching changes without
+    restoring files or judging the expected answers.
   - >-
     Reports a `pyproject.toml` whose parsed `[tool.skylos]` table differs
     from the base version, at the line of the first `[tool.skylos` header.
@@ -202,18 +208,19 @@ false_alarms_and_suppression:
       Editing any part of a GitHub workflow that runs Skylos is reported,
       even a step that has nothing to do with Skylos.
     - >-
+      An intentional update to a protected fixture also triggers this
+      rule. Check the expected result against the business requirement.
+    - >-
       Removing the whole `[tool.skylos]` table is reported without a line
       number, as are changes to protected files.
   suppress:
     - text: >-
-        `skylos done` does not read `# skylos: ignore` comments. Change the
-        check's mode, or narrow `protected_paths`, in the base commit's
-        `pyproject.toml`; settings in the change itself are ignored.
+        `skylos done` does not read `# skylos: ignore` comments. To make
+        all SKY-A114 findings advisory, change the check's mode in the
+        base commit's `pyproject.toml`. This keeps the default path list
+        if you have not set `protected_paths`.
       language: toml
       code: |
-        [tool.skylos.done]
-        protected_paths = [".skylos/", ".claude/settings.json"]
-
         [tool.skylos.done.checks]
         gate_tampering = "advise"
 

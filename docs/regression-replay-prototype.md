@@ -19,6 +19,11 @@ the Python source files you name. This supports new tests that did not exist at
 the buggy revision. Choose files that capture the entire behavior change you
 want to replay.
 
+If you need to run the original suite against proposed code, follow
+[Replay base tests with frozen fixtures](./done-gate.md#replay-base-tests-with-frozen-fixtures).
+That separate CI example restores the base tests and their inputs and
+expected answers, including data outside `tests/`.
+
 Use a Skylos build whose `skylos done replay --help` shows the replay-specific
 flags. Install pytest and the target project's dependencies in the same
 Python environment. Run from the target repository, or pass `--repo PATH`.
