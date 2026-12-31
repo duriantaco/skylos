@@ -9,6 +9,8 @@ from pathlib import Path
 from skylos.deadcode._registration_common import _FUNCTION_NODES, _executed_nodes
 from skylos.deadcode._registration_receivers import _RegistrationReceivers
 
+_INSTANCE = "instance"
+
 
 class _ProofLimit(Exception):
     pass
@@ -49,6 +51,7 @@ class _ProviderCalls(_RegistrationReceivers):
     def __init__(self, definitions, parsed_files):
         super().__init__(definitions, parsed_files)
         self.steps = 0
+        self.django_lookups = None
         self.returns = {}
         self.blocks = {}
         for parsed in parsed_files:
@@ -97,12 +100,16 @@ class _ProviderCalls(_RegistrationReceivers):
                 values.update(self._constructed_instances(target, seen))
             elif kind == "function":
                 values.update(self._factory_results(target, seen))
+        if not values and self.django_lookups is not None:
+            model = self.django_lookups.result_class(self, callee, context)
+            if model is not None:
+                values.add((model, "django_instance"))
         return values
 
     def _constructed_instances(self, cls, seen):
         # Only a resolved replacement from __new__ displaces the usual receiver.
         # Delegation to an external base can still allocate an instance of cls.
-        ordinary = {(cls, "instance")}
+        ordinary = {(cls, _INSTANCE)}
         scope = self.method_scope(cls)
         constructors = scope.class_methods.get("__new__", ()) if scope else ()
         if not constructors or constructors[0].decorator_list:
@@ -273,6 +280,15 @@ class _ProviderCalls(_RegistrationReceivers):
                 outcomes.add("fallthrough")
         return outcomes
 
+    def _method_receivers(self, attr, context):
+        for receiver, kind in self.possible(attr.value, context):
+            if kind in {"class", _INSTANCE}:
+                yield receiver, kind
+            elif kind == "django_instance" and self.django_lookups.stable_method(
+                self.definition_at(receiver), attr.attr
+            ):
+                yield receiver, _INSTANCE
+
     def call_targets(self, node):
         context = self.context(node)
         targets = set()
@@ -280,15 +296,13 @@ class _ProviderCalls(_RegistrationReceivers):
         if direct is not None:
             targets.add(direct)
         if isinstance(node.func, ast.Attribute):
-            for receiver, kind in self.possible(node.func.value, context):
-                if kind not in {"class", "instance"}:
-                    continue
+            for receiver, kind in self._method_receivers(node.func, context):
                 if self.member_rebound(
                     node.func.value,
                     receiver,
                     node.func.attr,
                     context,
-                    instance=kind == "instance",
+                    instance=kind == _INSTANCE,
                 ):
                     continue
                 scope = self.method_scope(receiver)
@@ -322,7 +336,7 @@ def _call_scope(source, call):
 
 def _constructed_method(source, attribute, scope):
     receiver = source.resolve(attribute.value, scope)
-    if not receiver or receiver[1] != "instance" or not source.plain_class(receiver[0]):
+    if not receiver or receiver[1] != _INSTANCE or not source.plain_class(receiver[0]):
         return None
     # Resolving the full attribute also checks for instance and class writes.
     method = source.resolve(attribute, scope)
@@ -485,7 +499,13 @@ class _ProviderTargets:
 
 
 def find_provider_method_targets(
-    definitions, parsed_files, candidates, *, proxy_names, common_proxy_methods
+    definitions,
+    parsed_files,
+    candidates,
+    *,
+    proxy_names,
+    common_proxy_methods,
+    root=None,
 ):
     """Record direct method references, then find reachable provider calls.
 
@@ -493,6 +513,7 @@ def find_provider_method_targets(
     classes' methods, without crediting another class with the same spelling.
     The longstanding current_app proxy contract remains a narrow fallback.
     """
+    from skylos.deadcode.django_model_lookup import DjangoModelLookups
     from skylos.deadcode.provider_call_entry import confirmed_entries, recover_entries
     from skylos.deadcode.provider_source_dispatch import _SourceDispatch
 
@@ -501,6 +522,7 @@ def find_provider_method_targets(
         _record_constructor_calls(source)
         if not candidates:
             return []
+        source.django_lookups = DjangoModelLookups(definitions, parsed_files, root)
         owners, pending, framework_owners = _provider_roots(source)
     except (_ProofLimit, RecursionError):
         return []
