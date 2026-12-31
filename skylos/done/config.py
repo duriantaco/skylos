@@ -240,7 +240,7 @@ def parse_done_config(pyproject_text: str | None) -> DoneConfig:
         MAX_STOP_BLOCKS,
         problems,
     )
-    protected = _protected_paths(table.get("protected_paths"), problems)
+    protected = _protected_paths(table, problems)
     orphan_rules = _orphans_block_rules(
         table.get("branch_orphans_block_rules"), problems
     )
@@ -356,24 +356,43 @@ def _bool(value, name: str, default: bool, problems: list[str]) -> bool:
     return value
 
 
-def _protected_paths(value, problems: list[str]) -> tuple[str, ...]:
-    if value is None:
-        return DEFAULT_PROTECTED_PATHS
-    if not isinstance(value, list) or not all(isinstance(p, str) for p in value):
-        problems.append("protected_paths must be a list of strings")
-        return DEFAULT_PROTECTED_PATHS
-    cleaned = []
-    for raw in value[:MAX_PROTECTED_PATHS]:
+def _path_list(table: Mapping, key: str, problems: list[str]) -> list[str] | None:
+    value = table.get(key)
+    if value is not None and (
+        not isinstance(value, list) or not all(isinstance(p, str) for p in value)
+    ):
+        problems.append(f"{key} must be a list of strings")
+        return None
+    return value
+
+
+def _protected_paths(table: Mapping, problems: list[str]) -> tuple[str, ...]:
+    base = _path_list(table, "protected_paths", problems)
+    if base is None:
+        base = list(DEFAULT_PROTECTED_PATHS)
+    # Preserve the original input limit for replacement lists, including their digest.
+    if len(base) > MAX_PROTECTED_PATHS:
+        problems.append(f"only the first {MAX_PROTECTED_PATHS} protected paths apply")
+        base = base[:MAX_PROTECTED_PATHS]
+    extra = _path_list(table, "extra_protected_paths", problems) or []
+    cleaned: dict[str, None] = {}
+    for raw in base + extra:
         path = raw.strip().replace("\\", "/")
         while path.startswith("./"):
             path = path[2:]
-        if path and not path.startswith("/") and ".." not in path.split("/"):
-            cleaned.append(path)
-        else:
+        if not path or path.startswith("/") or ".." in path.split("/"):
             problems.append(f"protected path {raw!r} ignored")
-    if len(value) > MAX_PROTECTED_PATHS:
-        problems.append(f"only the first {MAX_PROTECTED_PATHS} protected paths apply")
-    return tuple(dict.fromkeys(cleaned))
+            continue
+        if path in cleaned:
+            continue
+        if len(cleaned) == MAX_PROTECTED_PATHS:
+            problems.append(
+                f"extra_protected_paths truncated: only {MAX_PROTECTED_PATHS} "
+                "protected paths apply in total"
+            )
+            break
+        cleaned[path] = None
+    return tuple(cleaned)
 
 
 def _orphans_block_rules(value, problems: list[str]) -> tuple[str, ...]:

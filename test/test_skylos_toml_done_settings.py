@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from skylos.cicd.approval import parse_approval_config
+from skylos.cicd.approval import analyze_change, parse_approval_config
 from skylos.done.base import open_comparison
 from skylos.done.checks import CheckContext, check_gate_tampering
 from skylos.done.config import DoneConfig, base_config_text, parse_done_config
@@ -65,6 +65,29 @@ def test_base_config_text_prefers_skylos_toml_at_the_base(repo: Path):
 
     # The change never supplies its own settings.
     assert config.test_command == ("npm", "test")
+
+
+def test_risk_review_uses_extra_protected_paths_from_target_tip(repo: Path):
+    _git(repo, "switch", "-q", "main")
+    _write(
+        repo,
+        "skylos.toml",
+        '[done]\nextra_protected_paths = ["data/expected.json"]\n'
+        '[approval]\nveto_classes = ["guardrail_config_changed"]\n',
+    )
+    _git(repo, "commit", "-qam", "protect expected results on main")
+    _git(repo, "switch", "-q", "feature")
+    _write(repo, "data/expected.json", "{}\n")
+    _write(repo, "data/other.json", "{}\n")
+    _git(repo, "add", "--", "data/expected.json", "data/other.json")
+    _git(repo, "commit", "-qm", "add data files")
+
+    result = analyze_change(str(repo), "main")
+
+    assert result.complete
+    assert [(risk.cls, risk.rule_id, risk.file) for risk in result.vetoes] == [
+        ("guardrail_config_changed", "SKY-A114", "data/expected.json")
+    ]
 
 
 def test_editing_skylos_toml_is_gate_tampering(repo: Path):

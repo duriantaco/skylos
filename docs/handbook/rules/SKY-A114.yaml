@@ -22,7 +22,7 @@ verify:
 
 what_it_is: >-
   This rule reports edits to Skylos settings, workflows that run Skylos
-  and files listed in `protected_paths`. The default list covers Skylos
+  and files matching either protected path list. The default list covers Skylos
   settings and agent hooks. You can also protect test inputs and expected
   outputs anywhere in the repository.
 
@@ -150,18 +150,17 @@ how_skylos_decides:
     count; Skylos's own cache, receipts and session files do not.
   - >-
     Reports any changed, added, removed or renamed file that matches
-    `protected_paths`. The default list is `.skylos/`,
+    the combined protected paths. The default list is `.skylos/`,
     `.claude/settings.json`, `.claude/settings.local.json`,
     `.codex/hooks.json`, `.codex/config.toml` and `.cursor/hooks.json`.
     A pattern ending in `/` covers a folder. Glob patterns also work.
   - >-
-    Done reads the first available root file on the base branch, checking
-    `.skylos.toml`, `skylos.toml`, then `pyproject.toml`. Put
-    `protected_paths` in that file's Done table. The list replaces the
-    defaults. Keep the six entries above when adding paths
-    such as `tests/fixtures/`, `data/ledger.json` or `golden/`. Only the
-    first 100 entries apply. Skylos reports matching changes without
-    restoring files or judging the expected answers.
+    Set `extra_protected_paths = ["data/ledger.json", "golden/"]` in the
+    base commit's Done settings to keep current and future defaults.
+    An explicit `protected_paths` list replaces those defaults. Extras
+    follow the selected list, with duplicates removed and a combined
+    limit of 100 paths. Upgrade CI before switching. Skylos 5.14.0 and
+    earlier ignore `extra_protected_paths`.
   - >-
     Reports a `pyproject.toml` whose parsed `[tool.skylos]` table differs
     from the base version, at the line of the first `[tool.skylos` header.
