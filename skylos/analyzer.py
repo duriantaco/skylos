@@ -22,7 +22,7 @@ except ImportError:
     _fast_discover = None
 
 from skylos.visitors.base import (
-    IMPLICIT_DUNDERS,
+    IMPLICIT_METHODS,
     Visitor,
 )
 from skylos.visitors.stdlib_callbacks import HTML_PARSER_CALLBACKS, HTTP_HANDLER_CALLBACKS
@@ -3042,7 +3042,7 @@ def _is_killable_transitive_def(defn, all_defs: dict) -> bool:
     if defn.type in ("function", "method", "class", "type"):
         return not (
             _is_withheld_python_method(defn)
-            or (defn.type == "method" and defn.simple_name in IMPLICIT_DUNDERS)
+            or (defn.type == "method" and defn.simple_name in IMPLICIT_METHODS)
         )
     if (
         not _is_python_source_file(defn.filename)
@@ -4458,7 +4458,7 @@ class Skylos:
     ) -> bool:
         is_dunder = (
             caller_defn.type == "method"
-            and caller_defn.simple_name in IMPLICIT_DUNDERS
+            and caller_defn.simple_name in IMPLICIT_METHODS
         )
         if not is_dunder:
             return getattr(caller_defn, "confidence", 0) <= 0

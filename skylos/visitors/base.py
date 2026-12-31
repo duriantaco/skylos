@@ -273,6 +273,26 @@ IMPLICIT_DUNDERS = {
     "__attrs_post_init__",
 }
 
+# IPython and Jupyter look these methods up by name on the object they display
+# or complete: https://ipython.readthedocs.io/en/stable/config/integrating.html
+IPYTHON_HOOK_METHODS = {
+    "_ipython_display_",
+    "_ipython_key_completions_",
+    "_repr_html_",
+    "_repr_javascript_",
+    "_repr_jpeg_",
+    "_repr_json_",
+    "_repr_latex_",
+    "_repr_markdown_",
+    "_repr_mimebundle_",
+    "_repr_pdf_",
+    "_repr_png_",
+    "_repr_pretty_",
+    "_repr_svg_",
+}
+
+IMPLICIT_METHODS = IMPLICIT_DUNDERS | IPYTHON_HOOK_METHODS
+
 # printf-style conversion specifiers ("handle_%s" % name, "%(kind)s_view" % d).
 _PRINTF_CONVERSION_RE = re.compile(
     r"%(?:\([^)]*\))?[#0 +\-]*(?:\*|\d+)?(?:\.(?:\*|\d+))?[hlL]?[diouxXeEfFgGcrsa%]"
@@ -1470,6 +1490,10 @@ class Visitor(ast.NodeVisitor):
         self._receiver_types: dict[tuple[str, str], str] = {}
         self._module_wrapper_names: set[str] = set()
 
+    def _is_ipython_hook(self, name: str) -> bool:
+        """Only a name bound in a class body is looked up on the object."""
+        return self._binding_class_owner is not None and name in IPYTHON_HOOK_METHODS
+
     def add_def(
         self, name: str, t: str, line: int, node: Optional[ast.AST] = None, **extra: Any
     ) -> None:
@@ -1550,6 +1574,10 @@ class Visitor(ast.NodeVisitor):
                 defn.is_dunder = True
                 if defn.simple_name in IMPLICIT_DUNDERS:
                     defn.references += 1
+            elif t in {"method", "variable"} and self._is_ipython_hook(
+                defn.simple_name
+            ):
+                defn.references += 1
         self._skipped_local_defs.discard(name)
 
     def add_ref(self, name: str) -> None:
@@ -2835,6 +2863,7 @@ class Visitor(ast.NodeVisitor):
             or is_explicit_override
             or id(node) in self._type_checking_function_ids
             or _has_signature_stub_body(node)
+            or self._is_ipython_hook(node.name)
         )
 
         for arg in all_args:

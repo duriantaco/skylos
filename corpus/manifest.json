@@ -2262,6 +2262,33 @@
       }
     },
     {
+      "id": "python-ipython-display-hooks",
+      "path": "fixtures/python_ipython_display_hooks.py",
+      "description": "IPython and Jupyter call display methods such as _repr_html_ on the object they show, so the method and its helpers are used. Similar names and module functions are not.",
+      "source": {
+        "repo": "https://github.com/duriantaco/skylos",
+        "license": "Apache-2.0",
+        "notes": "Non-scored regression guard written for Skylos. The method names come from the IPython documentation."
+      },
+      "scan": {
+        "grep_verify": false
+      },
+      "expect": {
+        "absent": {
+          "unused_functions": [
+            "Invoice._repr_html_",
+            "Invoice._cell"
+          ]
+        },
+        "present": {
+          "unused_functions": [
+            "Invoice._repr_total",
+            "_repr_markdown_"
+          ]
+        }
+      }
+    },
+    {
       "id": "python-inherited-private-method",
       "path": "fixtures/python_inherited_private_method.py",
       "description": "A self call reaches the single-underscore method of the caller's own base when another base has a method with the same name.",
