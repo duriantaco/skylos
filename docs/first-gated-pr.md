@@ -308,7 +308,7 @@ On paid plans, installing the GitHub App can open a pull request named
 publishes a Cloud-verified "Skylos Quality Gate" check on pull requests and
 has no Skylos Done job. Close it to keep the workflow from this guide. If you
 merge it instead, remove "Skylos Done" from the ruleset or add Done back as
-described in [Done gate in CI](./done-gate.md#in-ci).
+described in [Done gate in CI](./done/ci.md).
 
 ## Troubleshooting
 

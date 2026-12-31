@@ -156,23 +156,13 @@ Review what hooks caught with `skylos agent recap`, harden agent permissions wit
 skylos done --base main
 ```
 
-`skylos done` compares your branch against `main`, runs your test suite itself, writes a receipt to `.skylos/receipts/`, and blocks:
+The [Done gate](./docs/done-gate.md) compares your branch with `main` and runs your tests. It checks for deleted or skipped tests, weaker settings and code that hard-codes test answers. Run `skylos done receipt` to see [what passed and what blocked](./docs/done/receipts.md).
 
-- deleted or skipped tests, and tests left with no asserts
-- loosened test configs or CI steps
-- code that special-cases tests to fake a pass
-- code left without callers (advisory)
+Done reads settings from `main`. It detects pytest automatically. For other runners, [set the test command and JUnit report path](./docs/done/settings.md#test-results). If tests read expected answers from files, [protect those fixtures](./docs/done/fixtures.md).
 
-To run this check alone on every pull request, use the [Skylos Done action](https://github.com/duriantaco/skylos-done).
+To check each PR, use the [Skylos Done action](https://github.com/duriantaco/skylos-done) or [copy the workflow](./docs/done/ci.md).
 
-Settings are read from `main` so a branch cannot weaken its own check. pytest runs automatically; other runners need one line in `pyproject.toml` or `skylos.toml`:
-
-```toml
-[tool.skylos.done]
-test_command = "npm test"
-```
-
-Also in this group: `skylos verify` (static AI-code checks, no LLM), `skylos done replay` (prove a test catches a regression), `skylos stack` (verify stacked PRs), and `skylos contract` (project hallucination contracts). See [Done Gate](./docs/done-gate.md) and [All Commands — Group 3](./docs/commands.md#3-coding-agent-guardrails).
+[More agent commands](./docs/commands.md#3-coding-agent-guardrails) · `skylos verify` for static AI-code checks · [`skylos done replay`](./docs/regression-replay-prototype.md) for regression tests · `skylos stack` for stacked PRs · `skylos contract` for project contracts
 
 ---
 

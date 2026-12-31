@@ -5,6 +5,10 @@ which plugins it loads and where local exceptions apply. Put settings
 under `[tool.skylos]` in `pyproject.toml` or at the top level of
 `skylos.toml` or `.skylos.toml`.
 
+Done reads [test commands and blocking checks](./done/settings.md) from the base commit.
+To protect fixtures, use [`protected_paths` on 5.14.0](./done/fixtures.md#skylos-5140)
+or [`extra_protected_paths` when supported](./done/fixtures.md#add-paths-without-replacing-defaults).
+
 ## Check a dead-code false positive
 
 Before deleting a symbol, check how the service starts. A worker, plugin
