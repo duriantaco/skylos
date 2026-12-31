@@ -1,14 +1,16 @@
 # Done gate (`skylos done`)
 
-`skylos done` decides whether a change is finished, with evidence. It runs
+`skylos done` checks a change against your project's completion rules. It runs
 the tests itself, compares the tests and test settings with the base, looks
 for edits to Skylos's own settings, for added secrets and made-up imports, for
 code written to pass particular tests instead of being right, for
 linters, type checkers, scanners and CI checks the change silenced, and for
 code the change left without callers, then writes a receipt.
 
-It gives no opinions and writes no style comments: each check passes or
-fails with evidence, the way CI does.
+A [passing receipt](#receipt) tells you which checks ran and what they
+found. If tests read expected answers from files, you can
+[protect those files](#protect-fixture-files) or
+[replay the base tests with their original data](#replay-base-tests-with-frozen-fixtures).
 
 ```bash
 skylos done                     # uncommitted changes, compared with HEAD (see below)
@@ -210,15 +212,16 @@ a marker or renaming a test cannot newly excuse its absence. Runtime
 deselection by a hook is insufficient evidence of a trusted exclusion;
 unexplained missing tests produce an unfinished result.
 
-**pytest settings (SKY-A112).** An existing `pytest.toml`, `.pytest.toml`,
-`pyproject.toml`, `pytest.ini`, `tox.ini` or `setup.cfg` is compared setting
-by setting: newly set or narrowed `testpaths`, new `norecursedirs` entries,
-new `--ignore`/`-k`/`-m` options, changed `python_files`, and removed
-`-W error`/`filterwarnings = error` entries, `--strict-markers`,
-`--strict-config` and strict settings are reported. pytest reads only one
-file at the root (in the order listed); when the change makes a different
-file the one it reads, such as a new `.pytest.toml` in front of
-`pyproject.toml`, that file is compared with the base's settings. A
+**pytest settings (SKY-A112).** Done looks for root settings in
+`pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `pyproject.toml`,
+`tox.ini` and `setup.cfg`, in that order. The last three need a pytest
+section. If a new `pytest.toml` takes precedence over `pytest.ini`, Done
+compares its settings with those of the base's `pytest.ini`.
+
+Done reports newly set or narrowed `testpaths`, new `norecursedirs`
+entries, new `--ignore`/`-k`/`-m` options, changed `python_files`, and
+removed `-W error`/`filterwarnings = error` entries, `--strict-markers`,
+`--strict-config` and strict settings. A
 `conftest.py` hook is reported when added or changed if it decides
 collection, how a test is called, its report or the exit status (such as
 `pytest_pyfunc_call`, `pytest_runtestloop` or `pytest_fixture_setup`), or if
@@ -697,6 +700,38 @@ while it runs. Blocking test checks for other commands require `junit_xml`:
 exit zero alone is insufficient evidence that tests ran. Known blocking
 static findings stop the expensive test run until
 the agent fixes them.
+
+### Protect fixture files
+
+An unchanged test can pass with a wrong balance if the same change also
+updates the expected balance in `data/ledger.json`. Done runs the tests
+with the files in the checkout. Even when Done collects parametrized cases
+on the base, comparing case counts cannot tell you whether the expected
+balances changed.
+
+To block edits to selected inputs and golden outputs, set `protected_paths`
+in the configuration Done reads on the trusted base branch. Done uses
+the first available file at the repository root, checking `.skylos.toml`,
+`skylos.toml`, then `pyproject.toml`. It does not merge their settings.
+
+**Setting this list replaces the defaults.** This `pyproject.toml` example
+keeps all six default entries and adds three project paths. In a standalone
+Skylos file, put the list in the existing Done table, usually `[done]`.
+
+```toml
+[tool.skylos.done]
+protected_paths = [
+  ".skylos/", ".claude/settings.json", ".claude/settings.local.json",
+  ".codex/hooks.json", ".codex/config.toml", ".cursor/hooks.json",
+  "tests/fixtures/", "data/ledger.json", "golden/",
+]
+```
+
+Use repository-relative files, directory prefixes ending in `/`, or glob
+patterns. Only the first 100 entries apply. With the default blocking
+policy, SKY-A114 flags any matching edit, including an intentional update.
+It checks paths and leaves the files unchanged. Review deliberate changes
+to expected answers against the specification.
 
 ## In the agent loop
 
@@ -1407,6 +1442,13 @@ check advises, never a verdict. Required CI starts without a cache.
 
 ## Receipt
 
+A passing Done receipt means the configured blocking checks passed.
+It records structural checks and test results. Check the command and any
+skipped checks to see what ran. **Business acceptance** needs independent
+tests derived from the requirements. For example, if the suite never checks
+how a reversal affects a balance, replaying it with the original data still
+leaves that rule untested.
+
 Each run writes `.skylos/receipts/<head>-<base>.json` and
 `.skylos/receipts/latest.json` (the directory ignores itself in Git). In
 GitHub Actions the receipt is also appended to the job summary, and in the
@@ -1515,15 +1557,79 @@ they do not isolate processes running under the same user. Skylos currently
 runs ordinary subprocesses: enforcing filesystem, credential and network
 boundaries needs the CI runner or an external sandbox.
 
+### Replay base tests with frozen fixtures
+
+To check whether the proposed code still passes the original suite, run
+this separate CI job alongside `skylos done`. Done's
+[base rerun](#already-failing-on-the-base) investigates failures on the
+base code. [`skylos done replay`](./regression-replay-prototype.md) keeps
+the fixed commit's fixtures while swapping selected source files.
+
+Commit a **fixture manifest** such as `ci/base-test-paths.txt` on the
+trusted base branch. List one literal repository-relative path per line,
+with no comments or blank lines. Use files or directories tracked at the
+merge base. Omit entries your project doesn't have.
+
+Include the suite, its helpers and settings, and all fixture inputs and
+expected outputs, even outside `tests/`. List the whole directory when a
+test discovers files by scanning it. Keep production data that you want
+to test at the PR revision out of this list.
+
+```text
+tests/
+conftest.py
+pytest.ini
+data/ledger.json
+golden/
+```
+
+Run this Bash step from a fresh checkout of the PR head with full history
+in an unprivileged, disposable GitHub Actions job. Use a trusted workflow.
+Adapt the target branch, install command and pytest settings file to your
+project. Install from the replay worktree **after** restoring the files.
+An editable install from the original checkout can load code and package
+data from there, even after you change directories.
+
+```bash
+set -euo pipefail
+head=$(git rev-parse HEAD)
+base=$(git merge-base origin/main "$head")
+manifest="$RUNNER_TEMP/base-test-paths.txt"
+git show "$base:ci/base-test-paths.txt" > "$manifest"
+git worktree add --detach "$RUNNER_TEMP/replay" "$head"
+cd "$RUNNER_TEMP/replay"
+git --literal-pathspecs restore --source="$base" --staged --worktree \
+  --pathspec-from-file="$manifest"
+unset PYTHONPATH
+python -m venv "$RUNNER_TEMP/replay-venv"
+py="$RUNNER_TEMP/replay-venv/bin/python"
+"$py" -m pip install -e . pytest
+"$py" -m pytest -q -c pytest.ini tests/
+```
+
+Git reads the manifest and the listed files from the merge base. In the
+replay worktree it restores deleted files and removes tracked files the
+PR added inside listed directories. You can also add `ci/base-test-paths.txt`
+to [`protected_paths`](#protect-fixture-files) to flag edits to the manifest.
+
+Unlisted files still come from the PR. Here `-c pytest.ini` selects the
+restored settings even if the PR adds `pytest.toml`. Use the same config
+path in the manifest and after `-c`. If the base suite needs no `conftest.py`
+above `tests/`, add `--confcutdir=tests` to keep pytest from loading a new
+root `conftest.py`. Done separately checks for changes that weaken test
+selection or alter results (SKY-A112).
+
+Pin external data separately. Keep the replay result alongside the Done
+receipt and run independent acceptance tests for business rules.
+
 ## Not yet
 
-- Run-time skips outside `conftest.py`: Done does not run the base when the
-  change's tests pass, so a test that passed at the base and is now skipped
-  by code it calls (for example `raise unittest.SkipTest`) still counts as
-  skipped, not failed.
-- Tests outside test functions: Skylos compares test functions (pytest,
-  unittest, JavaScript/TypeScript and Go), so rewriting a custom test-runner script
-  or deleting cases from a test data file is not caught.
+- A runtime skip can still go undetected when Done cannot match the test
+  to an unchanged pytest body or confirm that it passed on the base.
+- Rewriting a custom test runner or changing cases inside a data file
+  can leave the test inventory unchanged. Done does not automatically
+  identify and freeze the files a test reads. See
+  [Protect fixture files](#protect-fixture-files).
 - Per-test accounting for JavaScript/TypeScript runs is only as good as the
   JUnit XML the runner writes: Skylos does not add its own reporter to a
   Jest or Vitest command, check that every inventoried JS/TS test reported a
