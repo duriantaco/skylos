@@ -213,7 +213,7 @@ class _HookScanner(_WebScanner):
 
 
 class DjangoHookProof:
-    def __init__(self, analyzer):
+    def __init__(self, analyzer, *, parsed_files=None):
         self.defs = getattr(analyzer, "defs", {}) or {}
         self.classes = {}
         self.scanners = {}
@@ -232,12 +232,7 @@ class DjangoHookProof:
         root = Path(getattr(analyzer, "_project_root", ".")).resolve()
         if root.is_file():
             root = root.parent
-        paths = set()
-        for filename in {str(item.filename) for item in self.defs.values()}:
-            path = Path(filename).resolve()
-            if path.suffix in {".py", ".pyi"} and path.is_relative_to(root):
-                paths.add(path)
-        parsed = parse_python_files(sorted(paths))
+        parsed = self._project_sources(root, parsed_files)
         index = _DefinitionIndex(self.defs, parsed, root)
         self.shadowed = "django" in index.shadowed
         for module in parsed:
@@ -249,6 +244,17 @@ class DjangoHookProof:
             self.dynamic_fields.update(scanner.dynamic_fields)
             for name, info in scanner.evidence.classes.items():
                 self.classes[name] = (*info, scanner)
+
+    def _project_sources(self, root, parsed_files):
+        if parsed_files is not None:
+            # Empty local modules can shadow Django without contributing definitions.
+            return [p for p in parsed_files if p.path.resolve().is_relative_to(root)]
+        paths = set()
+        for filename in {str(item.filename) for item in self.defs.values()}:
+            path = Path(filename).resolve()
+            if path.suffix in {".py", ".pyi"} and path.is_relative_to(root):
+                paths.add(path)
+        return parse_python_files(sorted(paths))
 
     def expand(self, qualified, seen=()):
         if qualified is None or qualified in seen or len(seen) > 24:

@@ -252,7 +252,7 @@ def apply_dead_code_liveness(
         _mark(target, reason, report)
     _rescue_documented_public_methods(classes, class_methods, docs_text, report)
     _rescue_unique_external_attr_calls(
-        definitions, classes, class_methods, parsed_files, report
+        definitions, classes, class_methods, parsed_files, report, root=root
     )
     record_finite_dispatch_references(definitions, parsed_files)
     for target in find_exec_namespace_targets(
@@ -839,6 +839,8 @@ def _rescue_unique_external_attr_calls(
     class_methods: dict[str, list[Any]],
     parsed_files: list[ParsedPythonFile],
     report: LivenessReport,
+    *,
+    root: Path,
 ) -> None:
     if not class_methods:
         return
@@ -853,6 +855,7 @@ def _rescue_unique_external_attr_calls(
         definitions,
         parsed_files,
         candidates,
+        root=root,
         proxy_names=FRAMEWORK_PROXY_NAMES,
         common_proxy_methods=COMMON_UNTYPED_ATTR_CALLS,
     ):
