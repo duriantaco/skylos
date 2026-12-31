@@ -58,6 +58,45 @@ On GitHub, `.github/workflows/skylos.yml` has these jobs:
 `skylos cicd init --risk-review` adds a risk-review job, which `setup`
 does not.
 
+## Protect the answers your tests use
+
+A passing Done receipt records which checks ran and what they found.
+If a change updates both a balance calculation and the expected balance
+in `data/ledger.json`, the same test can still pass. A business rule
+that no test covers, such as how to reverse a payment, needs its own
+acceptance test.
+
+To flag changes to test data, add the paths to the trusted base's
+`pyproject.toml`. SKY-A114 checks files outside `tests/` too.
+
+```toml
+[tool.skylos.done]
+extra_protected_paths = ["tests/fixtures/", "data/ledger.json", "golden/"]
+```
+
+Leave `protected_paths` unset to inherit current and future hook protections.
+An explicit list replaces the defaults. Extras are added last, up to 100
+paths in total. Upgrade CI before switching. Skylos 5.14.0 and earlier
+ignore `extra_protected_paths`.
+
+**To run the original tests with the original answers**, use a separate
+CI job alongside Done. Commit a list such as `ci/base-test-paths.txt`
+on the trusted base. Include the test directory, helpers, settings and
+all data the tests read as expected answers.
+
+```text
+tests/
+pytest.ini
+data/ledger.json
+golden/
+```
+
+List one tracked path per line, without comments or blank lines. In a
+fresh checkout of the proposed code, restore the list and its contents
+from the merge base before installing the project and running pytest.
+List a whole directory when tests scan it so new files stay out of the
+replay. Leave production data you want to test off the list.
+
 ## The comment
 
 The first line shows the gate verdict and the results of Done and risk

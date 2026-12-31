@@ -327,10 +327,11 @@ large_diff = ["docs/"]
 
 Patterns ending in `/` match everything under that folder. Patterns with
 `*`, `?` or `[` are globs, and `*` matches across folders. Any other pattern
-matches that path or folder. The `skylos done` settings in
-`[tool.skylos.done]` still apply to the checks the risk review reuses:
-`protected_paths` and `test_command`, which test-exclusion rules read. The
-modes under `[tool.skylos.done.checks]` do not apply to the risk review.
+matches that path or folder. Risk review uses the same
+[protected files](./done-gate.md#protect-fixture-files) as Done.
+Both `protected_paths` and `extra_protected_paths` apply to
+`guardrail_config_changed`. Test-exclusion rules also read `test_command`.
+The modes under `[tool.skylos.done.checks]` do not apply to the risk review.
 Settings that cannot be used are listed as "Setting ignored" and in
 `settings.problems`.
 
