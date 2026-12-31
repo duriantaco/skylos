@@ -6,6 +6,7 @@ from urllib.parse import urlparse
 from skylos.cloud.credentials import get_key, save_key, PROVIDERS
 
 
+ATLASCLOUD_BASE_URL = "https://api.atlascloud.ai/v1"
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0"}
 LLM_EXTRA_INSTALL_COMMAND = 'pip install "skylos[llm]"'
 LLM_EXTRA_MISSING_MESSAGE = (
@@ -61,6 +62,7 @@ def detect_provider(model):
         "together/",
         "deepseek/",
         "xai/",
+        "atlascloud/",
     ]:
         if m.startswith(prefix):
             return prefix[:-1]
@@ -106,6 +108,7 @@ def resolve_llm_runtime(
     base_url = (
         (base_url_override or "").strip()
         or (os.getenv("SKYLOS_LLM_BASE_URL") or "").strip()
+        or (ATLASCLOUD_BASE_URL if provider == "atlascloud" else "")
         or (os.getenv("OPENAI_BASE_URL") or "").strip()
         or None
     )

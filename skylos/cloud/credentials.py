@@ -14,6 +14,7 @@ PROVIDERS = {
     "xai": "XAI_API_KEY",
     "together": "TOGETHER_API_KEY",
     "deepseek": "DEEPSEEK_API_KEY",
+    "atlascloud": "ATLASCLOUD_API_KEY",
 }
 
 

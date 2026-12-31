@@ -2,7 +2,11 @@ import os
 import time
 from .base import BaseAdapter
 from skylos.cloud.credentials import get_key, PROVIDERS
-from skylos.llm.runtime import LLM_EXTRA_INSTALL_COMMAND, load_litellm
+from skylos.llm.runtime import (
+    ATLASCLOUD_BASE_URL,
+    LLM_EXTRA_INSTALL_COMMAND,
+    load_litellm,
+)
 from skylos.llm.completion_diagnostics import (
     OUTPUT_BUDGET_FINISH_REASON,
     OUTPUT_BUDGET_SIGNAL,
@@ -73,6 +77,8 @@ class LiteLLMAdapter(BaseAdapter):
             )
 
         self.api_base = api_base or os.getenv("SKYLOS_LLM_BASE_URL")
+        if not self.api_base and self._detect_provider() == "atlascloud":
+            self.api_base = ATLASCLOUD_BASE_URL
         self._resolve_api_key()
 
     def _detect_provider(self):
@@ -91,8 +97,22 @@ class LiteLLMAdapter(BaseAdapter):
             return "mistral"
         if model.startswith("groq/"):
             return "groq"
+        if model.startswith("atlascloud/"):
+            return "atlascloud"
 
         return "openai"
+
+    def _request_model_and_provider(self):
+        # Atlas Cloud is an OpenAI-compatible gateway, so LiteLLM talks to it
+        # with the openai protocol; the ``atlascloud/`` prefix is routing only
+        # and is not part of the gateway's model id.
+        provider = self.explicit_provider
+        model = self.model
+        if self._detect_provider() == "atlascloud":
+            provider = "openai"
+            if (model or "").lower().startswith("atlascloud/"):
+                model = model[len("atlascloud/") :]
+        return model, provider
 
     def _is_local(self):
         model = (self.model or "").strip().lower()
@@ -349,19 +369,20 @@ class LiteLLMAdapter(BaseAdapter):
                 {"role": "user", "content": user_prompt},
             ]
 
+        request_model, request_provider = self._request_model_and_provider()
         kwargs = {
-            "model": self.model,
+            "model": request_model,
             "messages": messages,
             "temperature": self.temperature,
             "api_key": self.api_key,
         }
 
-        if self.explicit_provider is not None:
+        if request_provider is not None:
             # New model aliases may not exist in the bundled LiteLLM model map
             # yet. Preserve the caller's explicit provider so a valid model
             # such as ``gpt-5.4`` is routed without requiring a transport-only
             # ``openai/`` prefix.
-            kwargs["custom_llm_provider"] = self.explicit_provider
+            kwargs["custom_llm_provider"] = request_provider
 
         if self.max_tokens is not None:
             kwargs["max_tokens"] = self.max_tokens
@@ -423,16 +444,17 @@ class LiteLLMAdapter(BaseAdapter):
                 {"role": "user", "content": user_prompt},
             ]
 
+        request_model, request_provider = self._request_model_and_provider()
         kwargs = {
-            "model": self.model,
+            "model": request_model,
             "messages": messages,
             "temperature": self.temperature,
             "stream": True,
             "api_key": self.api_key,
         }
 
-        if self.explicit_provider is not None:
-            kwargs["custom_llm_provider"] = self.explicit_provider
+        if request_provider is not None:
+            kwargs["custom_llm_provider"] = request_provider
 
         if self.max_tokens is not None:
             kwargs["max_tokens"] = self.max_tokens

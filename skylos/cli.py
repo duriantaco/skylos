@@ -158,6 +158,7 @@ AGENT_PROVIDER_CHOICES = (
     "xai",
     "together",
     "deepseek",
+    "atlascloud",
     "ollama",
 )
 AGENT_PROVIDER_HELP = "Force LLM provider"
@@ -5665,6 +5666,7 @@ def main() -> None:
                         "groq": "groq/llama3-70b-8192",
                         "deepseek": "deepseek/deepseek-chat",
                         "xai": "xai/grok-2",
+                        "atlascloud": "atlascloud/deepseek-ai/deepseek-v4.1-flash",
                         "together": (
                             "together/meta-llama/Meta-Llama-3-70B-Instruct-Turbo"
                         ),
@@ -5951,6 +5953,7 @@ def main() -> None:
                     "groq": "groq/llama3-70b-8192",
                     "deepseek": "deepseek/deepseek-chat",
                     "xai": "xai/grok-2",
+                    "atlascloud": "atlascloud/deepseek-ai/deepseek-v4.1-flash",
                     "together": "together/meta-llama/Meta-Llama-3-70B-Instruct-Turbo",
                     "ollama": "ollama/llama3",
                 }

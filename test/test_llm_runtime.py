@@ -93,3 +93,37 @@ def test_llm_extra_importable_is_false_when_litellm_fails_to_import(monkeypatch)
 
     assert runtime.llm_extra_installed() is True
     assert runtime.llm_extra_importable() is False
+
+
+def test_atlascloud_provider_key_default_base_and_prefix(monkeypatch):
+    from skylos.llm.runtime import detect_provider, provider_key_env_var
+
+    monkeypatch.setattr("skylos.llm.runtime.get_key", lambda provider: "k")
+    monkeypatch.delenv("SKYLOS_LLM_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+
+    model = "atlascloud/deepseek-ai/deepseek-v4.1-flash"
+    assert detect_provider(model) == "atlascloud"
+    assert provider_key_env_var(model) == "ATLASCLOUD_API_KEY"
+
+    provider, api_key, base_url, is_local = resolve_llm_runtime(
+        model=model,
+        provider_override=None,
+        base_url_override=None,
+        console=None,
+        allow_prompt=False,
+    )
+
+    assert provider == "atlascloud"
+    assert api_key == "k"
+    assert base_url == "https://api.atlascloud.ai/v1"
+    assert is_local is False
+
+    _, _, override, _ = resolve_llm_runtime(
+        model=model,
+        provider_override=None,
+        base_url_override="https://proxy.example/v1",
+        console=None,
+        allow_prompt=False,
+    )
+    assert override == "https://proxy.example/v1"

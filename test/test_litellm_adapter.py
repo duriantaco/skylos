@@ -538,3 +538,38 @@ def test_explicit_provider_overrides_model_based_key_resolution(monkeypatch):
 
     assert ad.api_key == "ANTHRO_KEY"
     assert os.environ["ANTHROPIC_API_KEY"] == "ANTHRO_KEY"
+
+
+@pytest.mark.parametrize(
+    "model,provider",
+    [
+        ("atlascloud/deepseek-ai/deepseek-v4.1-flash", None),
+        ("deepseek-ai/deepseek-v4.1-flash", "atlascloud"),
+    ],
+)
+def test_atlascloud_uses_openai_protocol_and_default_base(monkeypatch, model, provider):
+    fake = _FakeLiteLLMModule(text="ok")
+    _install_fake_litellm(monkeypatch, fake_module=fake)
+    monkeypatch.delenv("SKYLOS_LLM_BASE_URL", raising=False)
+
+    ad = LiteLLMAdapter(model=model, api_key="K", provider=provider)
+    assert ad._detect_provider() == "atlascloud"
+    assert ad.complete("SYS", "USER") == "ok"
+
+    assert fake.last_kwargs["model"] == "deepseek-ai/deepseek-v4.1-flash"
+    assert fake.last_kwargs["custom_llm_provider"] == "openai"
+    assert fake.last_kwargs["api_base"] == "https://api.atlascloud.ai/v1"
+
+
+def test_atlascloud_respects_explicit_base_url(monkeypatch):
+    fake = _FakeLiteLLMModule(text="ok")
+    _install_fake_litellm(monkeypatch, fake_module=fake)
+
+    ad = LiteLLMAdapter(
+        model="atlascloud/zai-org/glm-5.2",
+        api_key="K",
+        api_base="https://proxy.example/v1",
+    )
+    ad.complete("SYS", "USER")
+
+    assert fake.last_kwargs["api_base"] == "https://proxy.example/v1"
