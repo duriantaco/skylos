@@ -427,7 +427,14 @@ def _mark(defn: Any, reason: str, report: LivenessReport) -> None:
     if refs is not None:
         refs[f"dead_code_liveness:{reason}"] = 1.0
         if reason.startswith(
-            ("flask_web_", "django_web_", "ros_launch_", "celery_", "robot_")
+            (
+                "flask_web_",
+                "django_web_",
+                "ros_launch_",
+                "celery_",
+                "gunicorn_",
+                "robot_",
+            )
         ):
             refs["framework_root"] = 1.0
         if reason in {"unittest_discovery", "pytest_hook"}:

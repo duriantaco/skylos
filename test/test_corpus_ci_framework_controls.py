@@ -43,6 +43,8 @@ CONTROLS = {
         "unused_functions": ["on_message"],
         "unused_variables": ["worker_hint"],
     },
+    "gunicorn-worker-class": {"unused_classes": ["SpareWorker"]},
+    "django-private-form-field": {"unused_variables": ["heading"]},
     "django-class-based-view": {
         "unused_functions": ["PageRenderer.format_page"],
         "unused_classes": ["PageFormatter"],

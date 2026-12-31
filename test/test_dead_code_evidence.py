@@ -3,6 +3,8 @@ from pathlib import Path
 import sqlite3
 from types import SimpleNamespace
 
+import pytest
+
 from skylos.analyzer import analyze
 from skylos.deadcode.collect import collect_dead_code_findings
 from skylos.deadcode.finding_evidence import attach_dead_code_validation
@@ -569,6 +571,77 @@ def test_gunicorn_config_settings_and_hooks_are_not_reported_dead(tmp_path):
         "unused_functions",
     )
     assert "ordinary.bind" in _unused_full_names(ordinary_result, "unused_variables")
+
+
+@pytest.mark.parametrize(
+    ("config", "source", "unused"),
+    [
+        ("gunicorn_conf.py", 'worker_class = "app.workers.First"', {"Second"}),
+        ("src/gunicorn_conf.py", 'worker_class = "app.workers.First"', {"Second"}),
+        ("service/gunicorn_conf.py", 'worker_class = "app.workers.First"', {"Second"}),
+        ("deploy/gunicorn.conf.py", 'logger_class = "app.workers.First"', {"Second"}),
+        (
+            "gunicorn_conf.py",
+            'worker_class = "app.workers.First"\nworker_class = "app.workers.Second"',
+            {"First"},
+        ),
+        (
+            "gunicorn_conf.py",
+            (
+                'worker_class = "app.workers.First"\n'
+                'if DEBUG:\n    worker_class = "app.workers.Second"'
+            ),
+            set(),
+        ),
+        (
+            "gunicorn_conf.py",
+            'def on_starting(server):\n    worker_class = "app.workers.First"',
+            {"First", "Second"},
+        ),
+        ("gunicorn_conf.py", 'worker_class = "sync"', {"First", "Second"}),
+        ("gunicorn_conf.py", 'wsgi_app = "app.workers.First"', {"First", "Second"}),
+        ("settings.py", 'worker_class = "app.workers.First"', {"First", "Second"}),
+    ],
+)
+def test_gunicorn_config_keeps_the_classes_it_names(tmp_path, config, source, unused):
+    config_path = tmp_path / config
+    config_path.parent.mkdir(exist_ok=True)
+    package = tmp_path / "app"
+    if config.startswith(("src/", "service/")):
+        package = config_path.parent / "app"
+    package.mkdir()
+    (package / "__init__.py").touch()
+    (package / "workers.py").write_text(
+        "class First:\n    pass\n\n\nclass Second:\n    pass\n"
+    )
+    config_path.write_text(source + "\n")
+
+    result = json.loads(
+        analyze(str(tmp_path), conf=60, grep_verify=False, trace_file=False)
+    )
+
+    assert {entry["simple_name"] for entry in result["unused_classes"]} == unused
+
+
+def test_gunicorn_class_path_is_kept_from_each_possible_working_directory(tmp_path):
+    for project in (tmp_path, tmp_path / "deploy"):
+        (project / "app").mkdir(parents=True)
+        (project / "app" / "__init__.py").touch()
+        (project / "app" / "workers.py").write_text(
+            "class First:\n    pass\n\n\nclass Second:\n    pass\n"
+        )
+    (tmp_path / "deploy" / "gunicorn_conf.py").write_text(
+        'worker_class = "app.workers.First"\n'
+    )
+
+    result = json.loads(
+        analyze(str(tmp_path), conf=60, grep_verify=False, trace_file=False)
+    )
+
+    assert _unused_full_names(result, "unused_classes") == {
+        "app.workers.Second",
+        "deploy.app.workers.Second",
+    }
 
 
 def test_django_urlconf_error_handler_aliases_are_not_reported_dead(tmp_path):

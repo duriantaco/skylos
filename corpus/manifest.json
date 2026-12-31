@@ -366,6 +366,54 @@
       }
     },
     {
+      "id": "gunicorn-worker-class",
+      "path": "fixtures/gunicorn_worker_class",
+      "description": "Gunicorn imports the classes that worker_class and logger_class name.",
+      "source": {
+        "repo": "https://github.com/duriantaco/skylos/issues/1464",
+        "license": "Apache-2.0",
+        "notes": "Reduced from issue #1464's worker_class false positive."
+      },
+      "expect": {
+        "absent": {
+          "unused_classes": [
+            "TimeoutWorker",
+            "QuietLogger"
+          ],
+          "unused_functions": [
+            "TimeoutWorker.handle_request"
+          ]
+        },
+        "present": {
+          "unused_classes": [
+            "SpareWorker"
+          ]
+        }
+      }
+    },
+    {
+      "id": "django-private-form-field",
+      "path": "fixtures/django_private_form_field",
+      "description": "A form field stays live when its field class has a private name.",
+      "source": {
+        "repo": "https://github.com/duriantaco/skylos/issues/1464",
+        "license": "Apache-2.0",
+        "notes": "Reduced from issue #1464's private field class false positive."
+      },
+      "expect": {
+        "absent": {
+          "unused_variables": [
+            "firmware"
+          ]
+        },
+        "present": {
+          "unused_variables": [
+            "heading"
+          ]
+        }
+      }
+    },
+    {
       "id": "django-class-based-view",
       "path": "fixtures/django_cbv",
       "description": "Django class-based views should not be treated as dead framework classes.",

@@ -45,7 +45,7 @@ ORM_DECLARATIVE_CONSTRUCTORS = frozenset(
 # ``models.CharField(...)``, ``forms.EmailField(...)``, Wagtail's
 # ``RichTextField``/``StreamField``, DRF serializer fields: a class attribute
 # built by a ``*Field`` constructor is collected by the class's metaclass.
-_FIELD_CONSTRUCTOR_RE = re.compile(r"^[A-Z][A-Za-z0-9]*Field$")
+_FIELD_CONSTRUCTOR_RE = re.compile(r"^_*[A-Z][A-Za-z0-9]*Field$")
 
 PYTHON_BUILTINS = {
     "print",

@@ -204,3 +204,27 @@ def test_django_signatures_and_format_files(tmp_path):
     assert any(name.endswith("Thing.helper.unused_arg") for name in reported)
     assert any(name.endswith("helpers.LOCAL_CONSTANT") for name in reported)
     assert any(name.endswith("fields._private.unused_flag") for name in reported)
+
+
+def test_form_field_with_a_private_field_class_is_live(tmp_path):
+    _write(
+        tmp_path,
+        {
+            "forms.py": (
+                "from django import forms\n\n\n"
+                "class _TrimmedField(forms.CharField):\n"
+                "    pass\n\n\n"
+                "def _label():\n"
+                "    return 'Report'\n\n\n"
+                "class ReportForm(forms.Form):\n"
+                "    firmware = _TrimmedField()\n"
+                "    heading = _label()\n\n\n"
+                "print(ReportForm())\n"
+            ),
+        },
+    )
+
+    reported = _reported(tmp_path)
+
+    assert not any(name.endswith("ReportForm.firmware") for name in reported)
+    assert any(name.endswith("ReportForm.heading") for name in reported)

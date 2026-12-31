@@ -23,6 +23,8 @@
 * **clean:** Keep a leading UTF-8 byte-order mark when removing or commenting out Python dead code. `skylos clean` and `skylos -i` now refuse edits that would turn a comment into a conflicting encoding declaration.
 * **deadcode:** Keep `process_view`, `process_exception` and `process_template_response` on plain classes listed in Django's `MIDDLEWARE` setting. `process_request` and `process_response` still need `MiddlewareMixin`, which is what calls them.
 * **deadcode:** Keep a private method such as `_load` when a subclass calls it through `self` and another base class has a method with the same name. ([#1449](https://github.com/duriantaco/skylos/issues/1449))
+* **deadcode:** Keep classes that a Gunicorn config file names in `worker_class` or `logger_class`. ([#1464](https://github.com/duriantaco/skylos/issues/1464))
+* **deadcode:** Keep model and form fields built from a private field class such as `_TrimmedField()`. ([#1464](https://github.com/duriantaco/skylos/issues/1464))
 * **deadcode:** Follow Python callbacks on function-local HTML parsers and HTTP handlers when the enclosing function feeds the parser or registers the handler with a server.
 * **deadcode:** Keep TypeScript exports referenced by optional tuple elements, mapped types and JavaScript namespace imports in top-level JSDoc annotations.
 * **deadcode:** Distinguish Rust field reads from calls to methods with the same name in opt-in dead-code scans.
