@@ -11,6 +11,7 @@
 
 ### Bug Fixes
 
+* **setup:** `skylos setup` keeps the line endings of `AGENTS.md`, `CLAUDE.md`, `.gitignore` and `pyproject.toml` when it edits them, instead of rewriting every line to the host platform's default line endings.
 * **security:** On Windows with Python 3.12 or later, project source checks no longer treat unchanged files as modified. This prevents false TLS verification findings (SKY-D210) on safe code. ([#1443](https://github.com/duriantaco/skylos/issues/1443))
 * **mcp:** On Windows, the stdio server no longer lets child processes inherit the client's stdin pipe. Git and the graph build's process-pool workers used to block in their startup while the transport had a read pending on that pipe, so tool calls such as `change_map` and `graph_find` never returned.
 * **cloud:** On Windows with Python 3.12 or earlier, `skylos sync setup` and `skylos sync upgrade` no longer crash when writing the pre-push hook or workflow. Python 3.13 added Windows support for `os.fchmod`.

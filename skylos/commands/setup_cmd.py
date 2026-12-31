@@ -152,14 +152,23 @@ def agent_block(base: str) -> str:
     return f"{MARK_START}\n{AGENT_BLOCK.format(base=base)}\n{MARK_END}\n"
 
 
+def _detect_newline(text: str) -> str:
+    """The line ending that added text uses to match the file it joins."""
+    match = re.search(r"\r\n?|\n", text)
+    return match.group() if match else "\n"
+
+
 def _append(existing: str | None, block: str) -> str:
     if not existing:
         return block
-    separator = "\n\n"
-    if existing.endswith("\n\n"):
+    newline = _detect_newline(existing)
+    if newline != "\n":
+        block = block.replace("\n", newline)
+    separator = newline + newline
+    if existing.endswith(newline + newline):
         separator = ""
-    elif existing.endswith("\n"):
-        separator = "\n"
+    elif existing.endswith(newline):
+        separator = newline
     return existing + separator + block
 
 
@@ -169,8 +178,13 @@ def merge_block(existing: str | None, block: str) -> str:
     start = existing.find(MARK_START)
     end = existing.find(MARK_END, max(start, 0))
     if start >= 0 and end > start:
+        newline = _detect_newline(existing)
+        if newline != "\n":
+            block = block.replace("\n", newline)
         tail = existing[end + len(MARK_END):]
-        if tail.startswith("\n"):
+        if tail.startswith("\r\n"):
+            tail = tail[2:]
+        elif tail.startswith("\n"):
             tail = tail[1:]
         return existing[:start] + block + tail
     return _append(existing, block)
@@ -207,7 +221,8 @@ def write_agent_files(root: Path, base: str) -> Step:
         existing = None
         if path.exists():
             try:
-                existing = path.read_text(encoding="utf-8")
+                with path.open(encoding="utf-8", newline="") as handle:
+                    existing = handle.read()
             except (OSError, UnicodeDecodeError):
                 skipped.append(f"{name} (could not be read)")
                 continue
@@ -218,7 +233,11 @@ def write_agent_files(root: Path, base: str) -> Step:
             current.append(name)
             continue
         try:
-            path.write_text(updated, encoding="utf-8")
+            if existing is None:
+                path.write_text(updated, encoding="utf-8")
+            else:
+                with path.open("w", encoding="utf-8", newline="") as handle:
+                    handle.write(updated)
         except OSError:
             skipped.append(f"{name} (could not be written)")
             continue
@@ -419,7 +438,8 @@ def write_done_table(root: Path) -> Step:
         if path.is_symlink() and not _inside(root, path):
             return Step("Tests", f"{shown} links outside the repository; left unchanged", False)
         try:
-            existing = path.read_text(encoding="utf-8")
+            with path.open(encoding="utf-8", newline="") as handle:
+                existing = handle.read()
         except (OSError, UnicodeDecodeError):
             return Step("Tests", f"{shown} could not be read; left unchanged", False)
         try:
@@ -440,7 +460,11 @@ def write_done_table(root: Path) -> Step:
         )
     block = "\n".join([header, DONE_TABLE_COMMENT, *lines]) + "\n"
     try:
-        path.write_text(_append(existing, block), encoding="utf-8")
+        if existing is None:
+            path.write_text(_append(existing, block), encoding="utf-8")
+        else:
+            with path.open("w", encoding="utf-8", newline="") as handle:
+                handle.write(_append(existing, block))
     except OSError as exc:
         return Step("Tests", f"could not write {shown}: {exc}", False)
     return Step("Tests", f"{shown}: {header} added; Done runs {runner} once it is committed")

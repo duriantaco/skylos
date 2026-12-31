@@ -462,6 +462,21 @@ def probe_hook_support(command: Sequence[str]) -> str | None:
     return match.group(0) if match else ""
 
 
+def _detect_newline(text: str) -> str:
+    """The line ending that added text uses to match the file it joins."""
+    match = re.search(r"\r\n?|\n", text)
+    return match.group() if match else "\n"
+
+
+def _gitignore_block(text: str, missing: list[str]) -> str:
+    newline = _detect_newline(text)
+    return (
+        ("" if text.endswith(newline) or not text else newline)
+        + newline.join([GITIGNORE_HEADER, *missing])
+        + newline
+    )
+
+
 def ensure_gitignored(project: Path) -> str | None:
     """Keep hook state out of Git. Returns a message when something changed."""
     if not (project / ".git").exists():
@@ -471,7 +486,7 @@ def ensure_gitignored(project: Path) -> str | None:
     gitignore = project / ".gitignore"
     if gitignore.exists():
         text = read_text_no_symlink(
-            gitignore, max_bytes=MAX_CONFIG_BYTES, encoding="utf-8"
+            gitignore, max_bytes=MAX_CONFIG_BYTES, encoding="utf-8", newline=""
         )
         if text is None:
             return f"Could not update {gitignore}; add {', '.join(GITIGNORE_ENTRIES)}."
@@ -479,17 +494,15 @@ def ensure_gitignored(project: Path) -> str | None:
         missing = [entry for entry in GITIGNORE_ENTRIES if entry not in present]
         if not missing:
             return None
-        block = (
-            ("" if text.endswith("\n") or not text else "\n")
-            + "\n".join([GITIGNORE_HEADER, *missing])
-            + "\n"
-        )
-        if not write_text_no_symlink(gitignore, text + block):
+        block = _gitignore_block(text, missing)
+        if not write_text_no_symlink(gitignore, text + block, newline=""):
             return f"Could not update {gitignore}; add {', '.join(missing)}."
         return f"Added {', '.join(missing)} to {gitignore}."
     local = project / ".skylos" / ".gitignore"
     if local.exists():
-        text = read_text_no_symlink(local, max_bytes=MAX_CONFIG_BYTES, encoding="utf-8")
+        text = read_text_no_symlink(
+            local, max_bytes=MAX_CONFIG_BYTES, encoding="utf-8", newline=""
+        )
         if text is None:
             return f"Could not update {local}; add receipts/ to ignore local receipts."
         entries = [e.replace(".skylos/", "", 1) for e in GITIGNORE_ENTRIES]
@@ -497,12 +510,8 @@ def ensure_gitignored(project: Path) -> str | None:
         missing = [entry for entry in entries if entry not in present]
         if not missing:
             return None
-        block = (
-            ("" if text.endswith("\n") or not text else "\n")
-            + "\n".join([GITIGNORE_HEADER, *missing])
-            + "\n"
-        )
-        if not write_text_no_symlink(local, text + block):
+        block = _gitignore_block(text, missing)
+        if not write_text_no_symlink(local, text + block, newline=""):
             return f"Could not update {local}; add {', '.join(missing)}."
         return f"Added {', '.join(missing)} to {local}."
     try:
