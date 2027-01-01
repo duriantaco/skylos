@@ -5650,6 +5650,7 @@ class Skylos:
                     "excluded_folders"
                 ),
                 module_names=getattr(self, "_module_names_by_file", None),
+                module_root=getattr(self, "_module_root_path", None),
                 django_converter_classes=getattr(
                     self, "_global_django_path_converter_classes", None
                 ),

@@ -18,11 +18,13 @@ from skylos.deadcode._reachability_bindings import (
     bound_names,
     import_bindings,
 )
+from skylos.deadcode.django_form_fields import declared_form_fields
 from skylos.deadcode.framework_liveness import _module_name
 from skylos.deadcode.python_import_roots import ModuleAliases
 from skylos.deadcode.python_proofs import qualified_name
 
 _FRAMEWORKS = {
+    "django",
     "pydantic",
     "pydantic_settings",
     "sqlmodel",
@@ -169,6 +171,7 @@ class _Member:
 @dataclass
 class _Model:
     path: Path
+    node: ast.ClassDef
     bases: tuple[str | None, ...]
     decorators: tuple[tuple[str | None, bool], ...]
     members: list[_Member] = field(default_factory=list)
@@ -237,6 +240,7 @@ class _ModelBindings:
                 key = f"@class:{len(self.models)}"
                 model = _Model(
                     info.path,
+                    node,
                     tuple(_qualified_head(base, bindings) for base in node.bases),
                     tuple(
                         (
@@ -478,6 +482,10 @@ def find_model_members(definitions, parsed_files, root):
         for item in definitions.values()
         if item.type in {"class", "variable", "method", "function"}
     }
+    for location in declared_form_fields(index.models, ancestors, expand):
+        target = definitions_at.get(location)
+        if target is not None and target.type == "variable":
+            yield target, "django_form_field"
     for key, model in index.models.items():
         resolve = partial(expand, importer=model.path)
         model_ancestors = ancestors(key)

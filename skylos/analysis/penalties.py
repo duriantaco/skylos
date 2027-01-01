@@ -4,6 +4,7 @@ from typing import Any, Optional, NamedTuple
 from skylos.constants import PENALTIES, get_non_library_dir_kind, is_test_path
 from skylos.config import is_whitelisted
 from skylos.deadcode.config_entrypoints import configured_entrypoint_reason
+from skylos.deadcode.gunicorn_liveness import is_gunicorn_config_path
 from skylos.deadcode.folder_role_bindings import (
     PYTEST_FIXTURE_PROVIDER_UNRESOLVED,
     PytestImportLookup,
@@ -929,23 +930,10 @@ def _check_django_path_converter(def_obj, analyzer, framework):
     return _suppress(def_obj, "Django path converter regex")
 
 
-def _is_gunicorn_config_path(filename):
-    normalized = (
-        Path(str(filename))
-        .stem.lower()
-        .replace(".", "_")
-        .replace("-", "_")
-    )
-    parts = set(filter(None, normalized.split("_")))
-    if normalized == "gunicorn":
-        return True
-    return "gunicorn" in parts and bool(parts & {"conf", "config"})
-
-
 def _check_gunicorn_config(def_obj):
     if not _is_python_file(def_obj.filename):
         return None
-    if not _is_gunicorn_config_path(def_obj.filename):
+    if not is_gunicorn_config_path(def_obj.filename):
         return None
     if not _is_likely_module_level(def_obj):
         return None

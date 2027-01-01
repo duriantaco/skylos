@@ -21,11 +21,36 @@ Acceptance rules:
 
 ## Current coverage
 
-The manifest has 88 cases and 351 explicit expectations: 201 absence checks and
-150 presence checks. Presence includes 126 unused-symbol controls, 17 quality
-expectations, four unused-file controls, and three separately recorded policy
-controls. These are assertions,
-not a whole-repository precision or recall score.
+The [manifest](manifest.json) has 112 cases with 270 absence checks and 214
+presence checks. These regression checks do not measure precision or recall
+on unseen repositories.
+
+### Framework cases
+
+Each link opens a fixture. The manifest records the source and expected
+findings. The [framework tests](../test/test_corpus_ci_framework_controls.py)
+also check that the guard fails if a required finding disappears.
+
+| Framework and example | Keep live | Still report |
+| --- | --- | --- |
+| Gunicorn [class paths](fixtures/gunicorn_worker_class/) and [aliases](fixtures/gunicorn_worker_alias/) | Selected worker, logger and request handler | Spare worker and unselected logger |
+| Gunicorn [selection](fixtures/gunicorn_worker_selection/) and [thread override](fixtures/gunicorn_worker_override/) | Config settings and both possible logger branches | Overwritten or unselected classes, a hook-local path and a worker replaced by Gunicorn |
+| Django [private fields](fixtures/django_private_form_field/) and [lookalikes](fixtures/django_field_lookalike/) | A field instance declared on a form | Helpers returning text, a constructor returning text and attributes on a plain class |
+| Django [name binding](fixtures/django_field_binding/) | An imported field subclass used on an inherited form | A replaced field and a call after rebinding the constructor |
+| Django [model lookup](fixtures/django_model_lookup/) | The method called on the retrieved object and its helper | Uncalled helper |
+| Django [middleware](fixtures/django_registered_mixin/) | Hooks called by the inherited dispatcher | Bypassed hooks and unregistered middleware |
+| Django REST framework [router](fixtures/drf_router/) | Mounted action and its helper | Uncalled helper |
+| FastAPI [dependencies](fixtures/fastapi_dependency_alias/) | Imported dependency and injected parameter | Unread ordinary parameter |
+| FastAPI [router loop](fixtures/fastapi_router_loop/) | Routes on included routers and the helper they call | Handler and helper on an imported but unmounted router |
+| Celery [application imports](fixtures/celery_app_imports/) | Applications selected by launch commands | Unselected application bindings |
+
+Run the two selection checks from [#1464](https://github.com/duriantaco/skylos/issues/1464)
+with their unused controls.
+
+```bash
+python scripts/corpus_ci.py --case gunicorn-worker-class --case gunicorn-worker-selection \
+  --case django-private-form-field --case django-field-lookalike
+```
 
 All 46 original absence-only cases now include real unused-symbol controls.
 The always-false loop has a separate reachable-loop partner. A model/settings
