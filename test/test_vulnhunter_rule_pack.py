@@ -1,4 +1,5 @@
 import json
+import math
 import shutil
 import subprocess
 from importlib import resources
@@ -47,7 +48,8 @@ def test_findings_do_not_hide_reported_scan_errors(
 ):
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/semgrep")
 
-    def scan(command, *, check):
+    def scan(command, *, check, timeout):
+        assert math.isfinite(timeout) and timeout > 0
         status_report = Path(command[command.index("--json-output") + 1])
         status_report.write_text(
             json.dumps({"results": [{"check_id": "test-finding"}], "errors": errors}),
