@@ -462,6 +462,23 @@ def probe_hook_support(command: Sequence[str]) -> str | None:
     return match.group(0) if match else ""
 
 
+def _gitignore_patterns(text: str) -> set[str]:
+    # Git splits patterns at LF. A bare CR inside a pattern is literal.
+    return {
+        line.removesuffix("\r").rstrip(" ")
+        for line in text.removeprefix("\ufeff").split("\n")
+    }
+
+
+def _gitignore_block(text: str, missing: list[str]) -> str:
+    match = re.search(r"\r?\n", text)
+    newline = match.group() if match else "\n"
+    separator = ""
+    if text and not text.endswith("\n"):
+        separator = "\n" if text.endswith("\r") else newline
+    return separator + newline.join([GITIGNORE_HEADER, *missing]) + newline
+
+
 def ensure_gitignored(project: Path) -> str | None:
     """Keep hook state out of Git. Returns a message when something changed."""
     if not (project / ".git").exists():
@@ -471,38 +488,32 @@ def ensure_gitignored(project: Path) -> str | None:
     gitignore = project / ".gitignore"
     if gitignore.exists():
         text = read_text_no_symlink(
-            gitignore, max_bytes=MAX_CONFIG_BYTES, encoding="utf-8"
+            gitignore, max_bytes=MAX_CONFIG_BYTES, encoding="utf-8", newline=""
         )
         if text is None:
             return f"Could not update {gitignore}; add {', '.join(GITIGNORE_ENTRIES)}."
-        present = {line.strip() for line in text.splitlines()}
+        present = _gitignore_patterns(text)
         missing = [entry for entry in GITIGNORE_ENTRIES if entry not in present]
         if not missing:
             return None
-        block = (
-            ("" if text.endswith("\n") or not text else "\n")
-            + "\n".join([GITIGNORE_HEADER, *missing])
-            + "\n"
-        )
-        if not write_text_no_symlink(gitignore, text + block):
+        block = _gitignore_block(text, missing)
+        if not write_text_no_symlink(gitignore, text + block, newline=""):
             return f"Could not update {gitignore}; add {', '.join(missing)}."
         return f"Added {', '.join(missing)} to {gitignore}."
     local = project / ".skylos" / ".gitignore"
     if local.exists():
-        text = read_text_no_symlink(local, max_bytes=MAX_CONFIG_BYTES, encoding="utf-8")
+        text = read_text_no_symlink(
+            local, max_bytes=MAX_CONFIG_BYTES, encoding="utf-8", newline=""
+        )
         if text is None:
             return f"Could not update {local}; add receipts/ to ignore local receipts."
         entries = [e.replace(".skylos/", "", 1) for e in GITIGNORE_ENTRIES]
-        present = {line.strip() for line in text.splitlines()}
+        present = _gitignore_patterns(text)
         missing = [entry for entry in entries if entry not in present]
         if not missing:
             return None
-        block = (
-            ("" if text.endswith("\n") or not text else "\n")
-            + "\n".join([GITIGNORE_HEADER, *missing])
-            + "\n"
-        )
-        if not write_text_no_symlink(local, text + block):
+        block = _gitignore_block(text, missing)
+        if not write_text_no_symlink(local, text + block, newline=""):
             return f"Could not update {local}; add {', '.join(missing)}."
         return f"Added {', '.join(missing)} to {local}."
     try:
@@ -524,6 +535,7 @@ def _already_ignored(project: Path) -> bool:
         ".skylos/agent-session.lock",
         ".skylos/hook.log",
         ".skylos/receipts/latest.json",
+        ".skylos/agent-traces/x",
     ):
         try:
             proc = subprocess.run(
