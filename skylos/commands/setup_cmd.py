@@ -20,6 +20,7 @@ from skylos.cicd.init_setup import detect_done_setup, js_runner_settings
 from skylos.cicd.platforms import platform_from_remote
 from skylos.cicd.workflow import DONE_JOB_NAME, GATE_JOB_NAME, RISK_REVIEW_JOB_NAME, UPLOAD_JOB_NAME
 from skylos.commands import claude_hook_scope, install_hooks_cmd
+from skylos.core.git_safety import read_only_git_environment, worktree_safe_git_command
 from skylos.done.config import CONFIG_FILE_NAMES, parse_done_config, working_tree_config_file
 
 try:
@@ -107,12 +108,23 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _git(root: Path, *args: str, strip: bool = True) -> str:
+    env = read_only_git_environment()
     try:
+        command = worktree_safe_git_command(args, root, environ=env)
+        if command is None:
+            return ""
         result = subprocess.run(
-            ["git", *args], cwd=root, capture_output=True, text=True,
-            encoding="utf-8", timeout=20, check=False,
+            command,
+            cwd=root,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=20,
+            check=False,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
         return ""
     if result.returncode:
         return ""

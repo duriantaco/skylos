@@ -289,6 +289,7 @@ _GIT_TOUCHING_ENTRY_POINTS = [
     ),
     pytest.param(["cicd", "gate", "."], id="cicd-gate"),
     pytest.param(["compare", ".", "--against", "{sarif}"], id="compare"),
+    pytest.param(["setup", "--no-codex"], id="setup"),
     pytest.param(["done", ".", "--base", "HEAD~1"], id="done"),
     pytest.param(["agent", "pre-commit", "."], id="agent-pre-commit"),
     pytest.param(["debt", ".", "--changed"], id="debt-changed"),
