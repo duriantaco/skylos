@@ -87,10 +87,17 @@ def scan_php_file(
         config = {}
 
     try:
+        from skylos.core.safe_cache_io import (
+            read_bytes_no_symlink,
+            source_file_max_bytes,
+        )
+
         path = Path(file_path)
         if path.suffix.lower() not in PHP_SOURCE_EXTS:
             raise ValueError("unsupported PHP path")
-        source = path.read_bytes()
+        source = read_bytes_no_symlink(path, max_bytes=source_file_max_bytes())
+        if source is None:
+            raise OSError("unreadable or oversized PHP source file")
     except Exception:
         return _empty_result(config)
 

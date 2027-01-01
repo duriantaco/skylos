@@ -15,7 +15,7 @@ RULE_ID = "SKY-A101"
 
 _HUNK_RE = re.compile(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 _PY_ASSERT_RE = re.compile(r"^\s*assert\s+(.+)$")
-_PY_EQUAL_ASSERT_RE = re.compile(r"^\s*assert\s+(.+?)\s*==\s*(.+)$")
+_PY_EQUAL_ASSERT_RE = re.compile(r"^\s*assert\s+(\S.*?)\s*==\s*(\S.*)$")
 _PY_STRONG_ASSERT_RE = re.compile(
     r"^\s*assert\s+.+(?:==|!=|<=|>=|<|>|\bin\b|\bnot\s+in\b).+"
 )
@@ -527,9 +527,9 @@ def _loosened_exception_finding(hunk: _Hunk, file_path: str) -> dict | None:
 
 # --- Weakened (not removed) assertions ---------------------------------------
 
-_PY_EQ_VALUE_RE = re.compile(r"^\s*assert\s+(.+?)\s*==\s*(.+?)\s*(?:#.*)?$")
+_PY_EQ_VALUE_RE = re.compile(r"^\s*assert\s+(\S.*?)\s*==\s*(\S.*?)[ \t]*(?:#[^\r\n]*)?$")
 _PY_IN_TUPLE_RE = re.compile(
-    r"^\s*assert\s+(.+?)\s+in\s+[\(\[\{](.+)[\)\]\}]\s*(?:,.*)?(?:#.*)?$"
+    r"^\s*assert\s+(\S.*?)\s+in\s+[\(\[\{](.+)[\)\]\}]\s*(?:,.*)?(?:#.*)?$"
 )
 _LEN_TARGET_RE = re.compile(r"^len\((.+)\)$")
 _JS_LENGTH_TARGET_RE = re.compile(r"^(.+)\.length$")

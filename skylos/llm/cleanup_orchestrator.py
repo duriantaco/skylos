@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -440,25 +441,28 @@ class CleanupOrchestrator:
             return []
 
         files = []
-        for fp in sorted(path.rglob("*")):
-            if fp.is_symlink() or not fp.is_file():
-                continue
-            if fp.suffix not in CODE_EXTENSIONS:
-                continue
-            parts = set(fp.relative_to(path).parts)
-            if parts & SKIP_DIRS:
-                continue
-            if any(p.endswith(".egg-info") for p in fp.relative_to(path).parts):
-                continue
-            resolved = _resolved_contained_file(fp, scan_root)
-            if resolved is None:
-                continue
-            try:
-                if resolved.stat().st_size > MAX_FILE_SIZE:
+        for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+            dirnames[:] = sorted(
+                d
+                for d in dirnames
+                if d not in SKIP_DIRS
+                and not d.endswith(".egg-info")
+                and not (Path(dirpath) / d).is_symlink()
+            )
+            base = Path(dirpath)
+            for fname in sorted(filenames):
+                fp = base / fname
+                if fp.is_symlink() or fp.suffix not in CODE_EXTENSIONS:
                     continue
-            except OSError:
-                continue
-            files.append(resolved)
+                resolved = _resolved_contained_file(fp, scan_root)
+                if resolved is None:
+                    continue
+                try:
+                    if resolved.stat().st_size > MAX_FILE_SIZE:
+                        continue
+                except OSError:
+                    continue
+                files.append(resolved)
 
         return files
 

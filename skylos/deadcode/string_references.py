@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 from skylos.deadcode.plugin_registry import _reachable_live_functions
-from skylos.deadcode.python_ast import ParsedPythonFile
+from skylos.deadcode.python_ast import ParsedPythonFile, parsed_source
 
 _TARGET_TYPES = {"class", "function"}
 _FUNCTION_NODES = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -277,6 +277,9 @@ def find_dynamic_module_attribute_targets(
     targets: list[Any] = []
     seen: set[int] = set()
     for parsed in parsed_files:
+        source = parsed_source(parsed)
+        if source is not None and "importlib" not in source:
+            continue
         import_functions, importlib_modules = _import_module_names(parsed.tree)
         if not import_functions and not importlib_modules:
             continue

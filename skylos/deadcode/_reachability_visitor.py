@@ -41,6 +41,7 @@ from skylos.deadcode._reachability_graph import (
 )
 
 _EXPORT_LIST = "__all__"
+_WORD_RE = re.compile(r"\w+")
 _STORING_METHODS = {
     "add",
     "append",
@@ -368,6 +369,7 @@ class SourceVisitor(ast.NodeVisitor):
         self.outside_consumer = False
         self.ignored_load_sites = ignored_load_sites
         self.display_sites = display_sites
+        self._has_classes = bool(index.classes)
         self.attribute_names = self._attribute_assignments(module.tree.body, {})
         self._external_containers: set[ast.AST] = set()
         self._reads_docstrings = _module_reads_docstrings(module.tree)
@@ -427,13 +429,20 @@ class SourceVisitor(ast.NodeVisitor):
         # comprehensions, boolean expressions, and callbacks all escape their
         # possible receiver constituents when the whole value escapes.
         pending = [expression]
+        ignored = self.ignored_load_sites
+        index = self.index
+        module = self.module
+        local = self.local
         while pending:
             part = pending.pop()
-            if isinstance(part, ast.Name) and (
-                part.lineno, part.col_offset
-            ) in self.ignored_load_sites:
+            part_type = type(part)
+            if part_type is ast.Constant:
                 continue
-            binding = self.index.resolve(part, self.module, self.local)
+            if part_type is ast.Name and ignored and (
+                part.lineno, part.col_offset
+            ) in ignored:
+                continue
+            binding = index.resolve(part, module, local)
             if self.outside_consumer:
                 self._record_external_container(part)
             unbound_method = self._unbound_method(part)
@@ -467,30 +476,40 @@ class SourceVisitor(ast.NodeVisitor):
                 # A bounded builtin lookup does not hand its receiver to
                 # arbitrary code. Protect only the possible attribute values
                 # when the call is visited, including a supplied default.
-                start = 1 if self._getattr_receiver(part) is not None else 0
+                start = (
+                    1
+                    if isinstance(part.func, ast.Name)
+                    and part.func.id == "getattr"
+                    and self._getattr_receiver(part) is not None
+                    else 0
+                )
                 pending.extend(part.args[start:])
-                pending.extend(kw.value for kw in part.keywords)
-            elif not isinstance(part, ast.Attribute):
+                if part.keywords:
+                    pending.extend(kw.value for kw in part.keywords)
+            elif part_type is not ast.Attribute and part_type is not ast.Name:
                 pending.extend(ast.iter_child_nodes(part))
 
     def _binding_is_ambiguous(self, name: str) -> bool:
-        return self.index.resolve(ast.Name(id=name), self.module, self.local) is None
+        return self.index.resolve_name(name, self.module, self.local) is None
 
     def visit_Constant(self, node: ast.Constant) -> None:
-        if not isinstance(node.value, str) or (
-            node.lineno, node.col_offset
-        ) in self.ignored_load_sites:
+        value = node.value
+        if not isinstance(value, str) or (
+            self.ignored_load_sites
+            and (node.lineno, node.col_offset) in self.ignored_load_sites
+        ):
             return
-        if len(node.value) > 65_536:
+        if len(value) > 65_536:
             self._opaque()
             self.graph.unread_text = True
             self.graph.references[self.module.path, node.lineno].append(
                 SourceReference("*", None, self.owner)
             )
             return
-        for name in set(re.findall(r"\w+", node.value)):
+        words = (value,) if value.isidentifier() else set(_WORD_RE.findall(value))
+        for name in words:
             if self._has_dynamic_lookup:
-                binding = self.index.resolve(ast.Name(id=name), self.module, self.local)
+                binding = self.index.resolve_name(name, self.module, self.local)
                 if binding and binding[0] in RECEIVER_BINDINGS:
                     self._protect_binding(binding)
             if name in self.index.by_simple_name:
@@ -1454,9 +1473,10 @@ class SourceVisitor(ast.NodeVisitor):
 
     def visit_Return(self, node: ast.Return | ast.Yield | ast.YieldFrom) -> None:
         if node.value is not None:
-            self.outside_consumer = self._owner_is_module_api()
-            self._protect_value(node.value)
-            self.outside_consumer = False
+            if self._has_classes:
+                self.outside_consumer = self._owner_is_module_api()
+                self._protect_value(node.value)
+                self.outside_consumer = False
             self.visit(node.value)
 
     def _owner_is_module_api(self) -> bool:
@@ -1478,17 +1498,22 @@ class SourceVisitor(ast.NodeVisitor):
     visit_YieldFrom = visit_Return
 
     def visit_List(self, node: ast.List | ast.Tuple | ast.Set) -> None:
-        for item in node.elts:
-            self._protect_value(item, retain_class=False)
+        if self._has_classes:
+            for item in node.elts:
+                self._protect_value(item, retain_class=False)
         self.generic_visit(node)
 
     visit_Tuple = visit_List
     visit_Set = visit_List
 
     def visit_Dict(self, node: ast.Dict) -> None:
-        for item in [*node.keys, *node.values]:
-            if item is not None:
-                self._protect_value(item, retain_class=False)
+        if self._has_classes:
+            for item in node.keys:
+                if item is not None:
+                    self._protect_value(item, retain_class=False)
+            for item in node.values:
+                if item is not None:
+                    self._protect_value(item, retain_class=False)
         self.generic_visit(node)
 
     def visit_Assign(self, node: ast.Assign) -> None:
@@ -1498,7 +1523,7 @@ class SourceVisitor(ast.NodeVisitor):
             for target in node.targets
         ):
             self._check_exports(node.value)
-        if self._receiver_assignment(node.targets, node.value):
+        if self._has_classes and self._receiver_assignment(node.targets, node.value):
             return
         self.generic_visit(node)
 
@@ -1532,7 +1557,7 @@ class SourceVisitor(ast.NodeVisitor):
     def visit_AnnAssign(self, node: ast.AnnAssign | ast.AugAssign) -> None:
         if isinstance(node.target, ast.Name) and node.target.id == _EXPORT_LIST:
             self._check_exports(node.value)
-        if isinstance(node, ast.AnnAssign) and self._receiver_assignment(
+        if self._has_classes and isinstance(node, ast.AnnAssign) and self._receiver_assignment(
             [node.target], node.value
         ):
             if node.annotation is not None:

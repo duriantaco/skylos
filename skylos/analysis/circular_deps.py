@@ -2,7 +2,7 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass, field
 from typing import Dict, List, Set, Tuple, Any
-from collections import defaultdict
+from collections import defaultdict, deque
 
 from skylos.analysis.python_imports import FROM_IMPORT_KINDS, PythonImports
 
@@ -283,75 +283,141 @@ class CircularDependencyAnalyzer:
         return _fast_find_cycles(edges, modules)
 
     def _find_cycles_py(self) -> List[List[str]]:
-        """Pure Python DFS cycle detection."""
-        cycles = []
-        visited = set()
-        # Sorted once up front: the traversal is then a pure function of the
-        # graph rather than of set iteration order (PYTHONHASHSEED).
+        """Pure Python iterative Tarjan-pruned DFS cycle detection."""
         adjacency = {
             node: sorted(neighbors) for node, neighbors in self.dependencies.items()
         }
+        all_nodes = sorted(
+            set(self.modules)
+            | set(adjacency)
+            | {target for targets in adjacency.values() for target in targets}
+        )
+        if not all_nodes or not adjacency:
+            return []
 
-        def dfs(node, path, path_set):
-            if node in path_set:
-                cycle_start = path.index(node)
-                cycle = path[cycle_start:] + [node]
-                min_idx = cycle.index(min(cycle[:-1]))
-                normalized = cycle[min_idx:-1] + cycle[:min_idx]
-                return [normalized]
+        sccs = _tarjan_scc_iterative(all_nodes, adjacency)
+        scc_id: Dict[str, int] = {}
+        in_cyclic_scc = set()
+        for cid, component in enumerate(sccs):
+            for member in component:
+                scc_id[member] = cid
+            if len(component) > 1 or (
+                len(component) == 1 and component[0] in self.dependencies.get(component[0], ())
+            ):
+                in_cyclic_scc.update(component)
+        if not in_cyclic_scc:
+            return []
 
-            if node in visited:
-                return []
+        reverse_adj: Dict[str, List[str]] = defaultdict(list)
+        for frm, tos in adjacency.items():
+            for to in tos:
+                reverse_adj[to].append(frm)
 
-            found_cycles = []
-            path.append(node)
-            path_set.add(node)
+        can_reach_cycle = set(in_cyclic_scc)
+        queue = deque(in_cyclic_scc)
+        while queue:
+            node = queue.popleft()
+            for prev in reverse_adj.get(node, ()):
+                if prev not in can_reach_cycle:
+                    can_reach_cycle.add(prev)
+                    queue.append(prev)
 
-            for neighbor in adjacency.get(node, ()):
-                found_cycles.extend(dfs(neighbor, path, path_set))
+        pruned_adj = {
+            node: [target for target in neighbors if target in can_reach_cycle]
+            for node, neighbors in adjacency.items()
+            if node in can_reach_cycle
+        }
 
-            path.pop()
-            path_set.remove(node)
-            visited.add(node)
+        pure_sink_cycle_scc: Set[int] = set()
+        for cid, component in enumerate(sccs):
+            if not component or component[0] not in in_cyclic_scc:
+                continue
+            if all(
+                len(pruned_adj.get(member, ())) == 1
+                and scc_id.get(pruned_adj[member][0]) == cid
+                for member in component
+            ):
+                pure_sink_cycle_scc.add(cid)
 
-            return found_cycles
+        unique_cycles: List[List[str]] = []
+        seen_sorted: Set[Tuple[str, ...]] = set()
+        finished_sink_cycles: Set[int] = set()
+        max_dfs_steps = 5_000_000
+        max_unique_cycles = 10_000
+        total_steps = 0
 
-        # Roots sorted too, so file discovery order cannot change the result.
-        for node in sorted(self.modules):
-            visited.clear()
-            found = dfs(node, [], set())
-            for cycle in found:
-                if cycle not in cycles:
-                    cycles.append(cycle)
+        for start_node in sorted(self.modules):
+            if start_node not in can_reach_cycle:
+                continue
+            if scc_id[start_node] in finished_sink_cycles:
+                continue
 
-        unique_cycles = []
-        seen = set()
-        for cycle in cycles:
-            key = tuple(sorted(cycle))
-            if key not in seen:
-                seen.add(key)
-                unique_cycles.append(cycle)
+            visited: Set[str] = set()
+            path: List[str] = [start_node]
+            path_set: Set[str] = {start_node}
+            stack: List[Tuple[str, int]] = [(start_node, 0)]
+
+            while stack:
+                cur, next_idx = stack[-1]
+                neighbors = pruned_adj.get(cur, ())
+                if next_idx < len(neighbors):
+                    stack[-1] = (cur, next_idx + 1)
+                    neighbor = neighbors[next_idx]
+                    total_steps += 1
+                    if total_steps > max_dfs_steps:
+                        return unique_cycles
+                    if neighbor in path_set:
+                        cycle_start = path.index(neighbor)
+                        cycle_slice = path[cycle_start:]
+                        min_idx = cycle_slice.index(min(cycle_slice))
+                        normalized = cycle_slice[min_idx:] + cycle_slice[:min_idx]
+                        sort_key = tuple(sorted(normalized))
+                        if sort_key not in seen_sorted:
+                            seen_sorted.add(sort_key)
+                            unique_cycles.append(normalized)
+                            if len(unique_cycles) >= max_unique_cycles:
+                                return unique_cycles
+                    elif neighbor not in visited:
+                        # Only a simple sink cycle yields the same result at every
+                        # entry. Skipping one vertex in a larger component can
+                        # hide a back edge when this walk reaches another entry.
+                        if scc_id[neighbor] in finished_sink_cycles:
+                            continue
+                        path.append(neighbor)
+                        path_set.add(neighbor)
+                        stack.append((neighbor, 0))
+                else:
+                    stack.pop()
+                    path.pop()
+                    path_set.discard(cur)
+                    visited.add(cur)
+                    if scc_id[cur] in pure_sink_cycle_scc:
+                        finished_sink_cycles.add(scc_id[cur])
 
         return unique_cycles
 
-    def suggest_break_point(self, cycle: List[str]) -> str:
+    def _incoming_degree_map(self) -> Dict[str, int]:
+        counts: Dict[str, int] = defaultdict(int)
+        for other_deps in self.dependencies.values():
+            for dep in other_deps:
+                counts[dep] += 1
+        return counts
+
+    def suggest_break_point(
+        self, cycle: List[str], incoming_counts: Dict[str, int] | None = None
+    ) -> str:
         if not cycle:
             return ""
 
-        incoming_counts = {}
-        for module in cycle:
-            count = 0
-            for other_deps in self.dependencies.values():
-                if module in other_deps:
-                    count += 1
-            incoming_counts[module] = count
+        if incoming_counts is None:
+            incoming_counts = self._incoming_degree_map()
 
         best = cycle[0]
         best_score = float("inf")
 
         for module in cycle:
             outgoing = len(self.dependencies.get(module, set()))
-            incoming = incoming_counts[module]
+            incoming = incoming_counts.get(module, 0)
             score = incoming - outgoing
             if score < best_score:
                 best_score = score
@@ -361,6 +427,7 @@ class CircularDependencyAnalyzer:
 
     def analyze(self) -> List[CircularDependency]:
         cycles = self.find_simple_cycles()
+        incoming_counts = self._incoming_degree_map() if cycles else {}
 
         findings = []
         for cycle in cycles:
@@ -370,7 +437,7 @@ class CircularDependencyAnalyzer:
             # length says nothing about impact (it made django's long, diffuse
             # cycles 144 x HIGH), so every cycle is LOW.
             severity = CIRCULAR_DEPENDENCY_SEVERITY
-            suggested = self.suggest_break_point(cycle)
+            suggested = self.suggest_break_point(cycle, incoming_counts)
 
             findings.append(
                 CircularDependency(
@@ -482,6 +549,58 @@ class CircularDependencyRule:
             True,
             f"Circular dependency check passed ({len(findings)} <= {self.max_cycles})",
         )
+
+
+def _tarjan_scc_iterative(
+    nodes: List[str], adjacency: Dict[str, List[str]]
+) -> List[List[str]]:
+    index_of: Dict[str, int] = {}
+    low: Dict[str, int] = {}
+    on_stack: Set[str] = set()
+    tarjan_stack: List[str] = []
+    components: List[List[str]] = []
+    counter = 0
+
+    for start in nodes:
+        if start in index_of:
+            continue
+        index_of[start] = low[start] = counter
+        counter += 1
+        tarjan_stack.append(start)
+        on_stack.add(start)
+        work: List[Tuple[str, int]] = [(start, 0)]
+
+        while work:
+            node, next_idx = work[-1]
+            neighbors = adjacency.get(node, ())
+            if next_idx < len(neighbors):
+                work[-1] = (node, next_idx + 1)
+                child = neighbors[next_idx]
+                if child not in index_of:
+                    index_of[child] = low[child] = counter
+                    counter += 1
+                    tarjan_stack.append(child)
+                    on_stack.add(child)
+                    work.append((child, 0))
+                elif child in on_stack and index_of[child] < low[node]:
+                    low[node] = index_of[child]
+            else:
+                work.pop()
+                if work:
+                    parent = work[-1][0]
+                    if low[node] < low[parent]:
+                        low[parent] = low[node]
+                if low[node] == index_of[node]:
+                    component: List[str] = []
+                    while True:
+                        member = tarjan_stack.pop()
+                        on_stack.discard(member)
+                        component.append(member)
+                        if member == node:
+                            break
+                    components.append(component)
+
+    return components
 
 
 def analyze_circular_dependencies(

@@ -1,5 +1,6 @@
 import re
 from pathlib import Path
+from typing import Any
 
 from skylos.core.result_cache import read_trace_payload
 
@@ -29,10 +30,19 @@ def _owner_of(qualified_name: str) -> str:
 
 class ImplicitRefTracker:
     def __init__(self):
+        self.reset()
+
+    def reset(self) -> None:
+        """Start a scan with fresh references and matching lookup indexes."""
         self.known_refs = set()
         self.known_qualified_refs = set()
         self.pattern_refs = []
         self._compiled_patterns = []
+        self._compiled_pattern_keys = set()
+        self._class_pattern_keys = set()
+        self._pattern_index_len = -1
+        self._global_patterns = []
+        self._module_patterns = {}
         self.f_string_patterns = {}
         self.coverage_hits = set()
         self.covered_files_lines = {}
@@ -98,14 +108,21 @@ class ImplicitRefTracker:
         self.pattern_refs.append((pattern, confidence))
         regex = _compile_pattern_ref(pattern)
         self._compiled_patterns.append((regex, confidence, pattern, source_module))
+        if hasattr(self, "_compiled_pattern_keys"):
+            self._compiled_pattern_keys.add((pattern, confidence, source_module))
 
     def add_class_pattern_ref(self, pattern, confidence, owner_class):
         if not owner_class or not is_specific_name_pattern(pattern):
             return
-        entry = (_compile_pattern_ref(pattern), confidence, pattern, owner_class)
-        if any(existing[1:] == entry[1:] for existing in self._class_patterns):
+        key = (confidence, pattern, owner_class)
+        keys = getattr(self, "_class_pattern_keys", None)
+        if keys is None:
+            keys = {existing[1:] for existing in self._class_patterns}
+            self._class_pattern_keys = keys
+        if key in keys:
             return
-        self._class_patterns.append(entry)
+        keys.add(key)
+        self._class_patterns.append((_compile_pattern_ref(pattern), *key))
 
     def apply_class_member_strings(self, definitions=None) -> None:
         """Turn a class's own method-name strings into class-scoped refs.
@@ -168,10 +185,13 @@ class ImplicitRefTracker:
         self.known_qualified_refs.update(
             getattr(other, "known_qualified_refs", ()) or ()
         )
-        seen = {
-            (entry[2], entry[1], entry[3] if len(entry) > 3 else None)
-            for entry in self._compiled_patterns
-        }
+        seen = getattr(self, "_compiled_pattern_keys", None)
+        if seen is None or len(seen) != len(self._compiled_patterns):
+            seen = {
+                (entry[2], entry[1], entry[3] if len(entry) > 3 else None)
+                for entry in self._compiled_patterns
+            }
+            self._compiled_pattern_keys = seen
         for entry in getattr(other, "_compiled_patterns", ()) or ():
             source_module = entry[3] if len(entry) > 3 else None
             key = (entry[2], entry[1], source_module)
@@ -203,30 +223,12 @@ class ImplicitRefTracker:
         The parent merges each returned tracker, so a worker only needs what
         the current file adds; carrying earlier files would re-send them.
         """
-        self.known_refs = set()
-        self.known_qualified_refs = set()
-        self.pattern_refs = []
-        self._compiled_patterns = []
-        self.f_string_patterns = {}
-        self.coverage_hits = set()
-        self.covered_files_lines = {}
-        self.traced_calls = set()
-        self.traced_by_file = {}
-        self._traced_by_basename = {}
-        self._coverage_by_basename = {}
-        self._class_patterns = []
-        self._subclasses_of = {}
-        self.reflective_params = {}
-        self.module_call_args = set()
-        self.reflected_modules = set()
-        self.discovered_subclass_bases = set()
-        self.class_member_strings = set()
-        self.opaque_member_lookup = False
-        self._class_exact_names = {}
-        self._class_exact_allowed = {}
+        self.reset()
 
     def reset_dynamic_refs(self) -> None:
         self._class_patterns.clear()
+        if hasattr(self, "_class_pattern_keys"):
+            self._class_pattern_keys.clear()
         self._subclasses_of.clear()
         self.reflective_params.clear()
         self.module_call_args.clear()
@@ -253,6 +255,25 @@ class ImplicitRefTracker:
                 return confidence, pattern
         return None
 
+    def _ensure_pattern_index(self) -> None:
+        current_len = len(self._compiled_patterns)
+        if getattr(self, "_pattern_index_len", -1) == current_len:
+            return
+        global_patterns = []
+        module_patterns: dict[str, list[tuple[int, Any, Any, str]]] = {}
+        for idx, entry in enumerate(self._compiled_patterns):
+            regex, confidence, pattern = entry[0], entry[1], entry[2]
+            source_module = entry[3] if len(entry) > 3 else None
+            if source_module:
+                module_patterns.setdefault(source_module, []).append(
+                    (idx, regex, confidence, pattern)
+                )
+            else:
+                global_patterns.append((idx, regex, confidence, pattern))
+        self._global_patterns = global_patterns
+        self._module_patterns = module_patterns
+        self._pattern_index_len = current_len
+
     def should_mark_as_used(self, definition):
         if getattr(definition, "name", None) in self.known_qualified_refs:
             return True, 100, "entrypoint (pyproject)"
@@ -263,13 +284,31 @@ class ImplicitRefTracker:
             return True, 95, "dynamic reference"
 
         def_qname = getattr(definition, "name", "")
-        for entry in self._compiled_patterns:
-            regex, confidence, pattern = entry[0], entry[1], entry[2]
-            source_module = entry[3] if len(entry) > 3 else None
-            if source_module and not def_qname.startswith(source_module + "."):
-                continue
-            if regex.match(simple_name):
-                return True, confidence, f"pattern '{pattern}'"
+        if self._compiled_patterns:
+            self._ensure_pattern_index()
+            best_idx = None
+            best_hit = None
+            for idx, regex, confidence, pattern in self._global_patterns:
+                if regex.match(simple_name):
+                    best_idx = idx
+                    best_hit = (True, confidence, f"pattern '{pattern}'")
+                    break
+            module_patterns = self._module_patterns
+            if module_patterns and "." in def_qname:
+                pos = def_qname.find(".")
+                while pos != -1:
+                    entries = module_patterns.get(def_qname[:pos])
+                    if entries is not None:
+                        for idx, regex, confidence, pattern in entries:
+                            if best_idx is not None and idx >= best_idx:
+                                break
+                            if regex.match(simple_name):
+                                best_idx = idx
+                                best_hit = (True, confidence, f"pattern '{pattern}'")
+                                break
+                    pos = def_qname.find(".", pos + 1)
+            if best_hit is not None:
+                return best_hit
 
         class_match = self._class_pattern_match(definition)
         if class_match is not None:
@@ -280,6 +319,13 @@ class ImplicitRefTracker:
             owner = _owner_of(str(def_qname or ""))
             if simple_name in self._class_exact_allowed.get(owner, ()):
                 return True, 70, f"pattern '{simple_name}'"
+
+        if (
+            not self._traced_by_basename
+            and not self.coverage_hits
+            and not self._coverage_by_basename
+        ):
+            return False, 0, None
 
         def_file = str(definition.filename)
         def_line = definition.line

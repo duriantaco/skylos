@@ -57,9 +57,13 @@ def apply_dart_project_bindings(definitions, metadata_by_file, project_root):
         if str(definition.filename).endswith(".dart"):
             by_file[str(Path(definition.filename).resolve())].append(definition)
     packages = {}
+    scanned_manifest_dirs = set()
     for path in metadata:
         directory = Path(path).parent
         while directory == root or root in directory.parents:
+            if directory in scanned_manifest_dirs:
+                break
+            scanned_manifest_dirs.add(directory)
             manifest = directory / "pubspec.yaml"
             if manifest.is_file() and not manifest.is_symlink():
                 text = (

@@ -434,15 +434,31 @@ _BLOCK_TYPES = frozenset({"statement_block", "program", "switch_case", "switch_d
 _EXIT_TYPES = frozenset(
     {"return_statement", "throw_statement", "continue_statement", "break_statement"}
 )
-_SQL_TEXT_RE = re.compile(
-    r"\bselect\b[\s\S]*\bfrom\b|\binsert\s+into\b|\bupdate\b[\s\S]*\bset\b"
-    r"|\bdelete\s+from\b|\breplace\s+into\b|\bmerge\s+into\b"
+_SQL_SINGLE_TEXT_RE = re.compile(
+    r"\binsert\s+into\b|\bdelete\s+from\b|\breplace\s+into\b|\bmerge\s+into\b"
     r"|\b(?:create|drop|alter|truncate)\s+(?:table|index|view|database|schema)\b"
-    r"|\bwhere\b[\s\S]*(?:=|<|>|\blike\b|\bin\b|\bis\b|\bbetween\b)"
     r"|\border\s+by\b|\bgroup\s+by\b|\bunion\s+(?:all\s+)?select\b"
     r"|\bcall\s+\w+\s*\(|\bexec(?:ute)?\s+\w+",
     re.IGNORECASE,
 )
+_SQL_PAIRED_RES = (
+    (re.compile(r"\bselect\b", re.IGNORECASE), re.compile(r"\bfrom\b", re.IGNORECASE)),
+    (re.compile(r"\bupdate\b", re.IGNORECASE), re.compile(r"\bset\b", re.IGNORECASE)),
+    (
+        re.compile(r"\bwhere\b", re.IGNORECASE),
+        re.compile(r"=|<|>|\blike\b|\bin\b|\bis\b|\bbetween\b", re.IGNORECASE),
+    ),
+)
+
+
+def _has_sql_text(text: str) -> bool:
+    if _SQL_SINGLE_TEXT_RE.search(text):
+        return True
+    for first_re, second_re in _SQL_PAIRED_RES:
+        first_match = first_re.search(text)
+        if first_match is not None and second_re.search(text, first_match.end()):
+            return True
+    return False
 _SQL_RAW_FRAGMENT_METHODS = frozenset(
     {
         "$queryRawUnsafe",
@@ -546,10 +562,15 @@ _TRPC_BUILDER_STEPS = {
     _TRPC_PROCEDURE: dict.fromkeys(("input", "output", "use", "meta"), _TRPC_PROCEDURE),
 }
 _HOST_CHECK_RE = re.compile(r"\.(?:hostname|host|origin)\b")
-_HOST_COMPARE_RE = re.compile(
+_HOST_COMPARE_CALLBACK_RE = re.compile(
     r"\.(?:some|every|find|findIndex)\s*\(\s*(?:\(?[\w$,\s]*\)?\s*=>|function\b)"
-    r"[\s\S]*(?:===|==|\.endsWith\s*\(|\.startsWith\s*\()"
 )
+_HOST_COMPARE_OP_RE = re.compile(r"===|==|\.endsWith\s*\(|\.startsWith\s*\(")
+
+
+def _has_host_compare(text: str) -> bool:
+    callback = _HOST_COMPARE_CALLBACK_RE.search(text)
+    return callback is not None and bool(_HOST_COMPARE_OP_RE.search(text, callback.end()))
 _TLS_ENV = "NODE_TLS_REJECT_UNAUTHORIZED"
 _REJECT_UNAUTHORIZED = "rejectUnauthorized"
 _SEVERITY_RANK = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
@@ -3149,7 +3170,7 @@ class _HandlerTaint:
                 guarded = True
             condition_text = _text(self.source, condition)
             if guarded and _HOST_CHECK_RE.search(condition_text) and (
-                _HOST_COMPARE_RE.search(condition_text)
+                _has_host_compare(condition_text)
             ):
                 facts.append(_Fact("", "host_check", node.end_byte, condition_text))
         facts.extend(project_checks.facts_before(self, self.call_statements, sink))
@@ -4672,9 +4693,7 @@ class _SinkChecker:
         pieces: list[str] = []
         self._literal_pieces(expr, pieces, 0)
         text = " ".join(pieces)
-        if _SQL_TEXT_RE.search(text):
-            return True
-        return False
+        return _has_sql_text(text)
 
     def _literal_pieces(self, node, pieces: list[str], depth: int) -> None:
         node = _unwrap(node)

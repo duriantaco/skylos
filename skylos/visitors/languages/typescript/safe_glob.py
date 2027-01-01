@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 MAX_TYPESCRIPT_GLOB_MATCHES = 512
+_MAX_GLOB_WALK_ENTRIES = 100_000
 _PRUNED_RECURSIVE_DIRS = frozenset(
     {".git", "node_modules", ".pnpm", ".venv", "venv", "__pycache__", ".tox"}
 )
@@ -100,6 +101,8 @@ def _glob_from_prefix(
         key = (step.path, step.segment)
         if key in visited:
             continue
+        if len(visited) >= _MAX_GLOB_WALK_ENTRIES:
+            return
         visited.add(key)
         if step.segment == len(parts):
             yield step.path

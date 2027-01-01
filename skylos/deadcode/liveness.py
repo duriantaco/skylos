@@ -509,6 +509,10 @@ def _is_support_file(defn: Any) -> bool:
     return False
 
 
+_LIVENESS_SKIP_DIRS = frozenset({".git", ".venv", "venv", "__pycache__"})
+_MAX_DOC_WALK_ENTRIES = 50_000
+
+
 def _python_files(root: Path, files: Iterable[str | Path] | None) -> list[Path]:
     if files is not None:
         explicit_files: list[Path] = []
@@ -523,12 +527,14 @@ def _python_files(root: Path, files: Iterable[str | Path] | None) -> list[Path]:
 
 
 def _walk_liveness_files(root: Path):
-    ignored = {".git", ".venv", "venv", "__pycache__"}
+    ignored = _LIVENESS_SKIP_DIRS
     if ignored.intersection(root.parts):
         return
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = [name for name in dirnames if name not in ignored]
         base = Path(dirpath)
+        dirnames[:] = [
+            name for name in dirnames if name not in ignored and not (base / name).is_symlink()
+        ]
         for filename in filenames:
             yield base / filename
 
@@ -538,11 +544,13 @@ def _read_public_docs(root: Path) -> str:
         return ""
     parts: list[str] = []
     seen_bytes = 0
-    for path in _walk_liveness_files(root):
+    for walked, path in enumerate(_walk_liveness_files(root)):
+        if walked >= _MAX_DOC_WALK_ENTRIES:
+            break
         if path.suffix.lower() not in DOC_EXTS and path.stem.upper() not in DOC_NAMES:
             continue
         try:
-            if not path.is_file():
+            if path.is_symlink() or not path.is_file():
                 continue
             size = path.stat().st_size
         except OSError:
@@ -578,11 +586,21 @@ def _rescue_optional_import_fallbacks(
     for ref, _ref_file in refs:
         referenced_simples.add(str(ref).rsplit(".", 1)[-1])
 
+    resolved_paths: dict[str, str] = {}
+
+    def _resolved_file(raw) -> str:
+        text = str(raw)
+        cached = resolved_paths.get(text)
+        if cached is None:
+            cached = str(Path(text).resolve())
+            resolved_paths[text] = cached
+        return cached
+
     conditional_by_file: dict[tuple[str, str], bool] = {}
     for imp in conditional_imports:
         simple = getattr(imp, "simple_name", "")
         if simple:
-            conditional_by_file[(str(Path(imp.filename).resolve()), simple)] = True
+            conditional_by_file[(_resolved_file(imp.filename), simple)] = True
 
     for defn in definitions.values():
         if getattr(defn, "type", None) not in {"class", "function"}:
@@ -590,7 +608,7 @@ def _rescue_optional_import_fallbacks(
         simple = getattr(defn, "simple_name", "")
         if simple not in referenced_simples:
             continue
-        key = (str(Path(defn.filename).resolve()), simple)
+        key = (_resolved_file(defn.filename), simple)
         if key in conditional_by_file:
             _mark(defn, "optional_import_fallback", report)
 

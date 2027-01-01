@@ -3097,6 +3097,9 @@ class _SecurityFlow(ValueFlow, ProjectTypes, _ScopeAttributes):
         import os
 
         for target in targets:
+            if target.is_symlink():
+                yield None
+                return
             if target.is_file():
                 yield target
             elif target.is_dir():
@@ -3104,7 +3107,10 @@ class _SecurityFlow(ValueFlow, ProjectTypes, _ScopeAttributes):
                 for dirpath, dirnames, filenames in os.walk(
                     target, followlinks=False, onerror=errors.append
                 ):
-                    dirnames.sort()
+                    dirnames[:] = sorted(
+                        name for name in dirnames
+                        if not os.path.islink(os.path.join(dirpath, name))
+                    )
                     base = Path(dirpath)
                     for filename in sorted(filenames):
                         candidate = base / filename
@@ -3121,16 +3127,18 @@ class _SecurityFlow(ValueFlow, ProjectTypes, _ScopeAttributes):
         if any(target is None for target in targets):
             self._child_words_cache["words"] = None
             return None
+        from skylos.core.safe_cache_io import read_text_no_symlink, source_file_max_bytes
+
         words = set()
         budget = _CHILD_MODULE_FILES
+        max_bytes = source_file_max_bytes()
         for file in self._iter_child_rust_files(targets):
             budget -= 1
             if file is None or budget < 0:
                 self._child_words_cache["words"] = None
                 return None
-            try:
-                text = file.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
+            text = read_text_no_symlink(file, max_bytes=max_bytes, errors="ignore")
+            if text is None:
                 self._child_words_cache["words"] = None
                 return None
             words.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", text))

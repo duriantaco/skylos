@@ -12,7 +12,7 @@ from skylos.deadcode.framework_liveness import (
     _eager_nodes,
     _qualified,
 )
-from skylos.deadcode.python_ast import parse_python_files
+from skylos.deadcode.python_ast import parse_python_files, parsed_source
 from skylos.deadcode.signature_contracts import _merge_c3_mro
 from skylos.deadcode.web_framework_liveness import (
     _WebScanner,
@@ -367,6 +367,9 @@ def _converter_scan_paths(definitions, files, root):
     return root, paths
 
 
+_MAX_CONVERTER_PRECHECK_BYTES = 2_000_000
+
+
 def _project_may_register_converters(definitions, paths):
     if any(
         definition.type == "import" and definition.name.split(".", 1)[0] == "django"
@@ -375,11 +378,34 @@ def _project_may_register_converters(definitions, paths):
         return True
     for path in paths:
         try:
-            text = path.read_text(encoding="utf-8", errors="ignore")
+            if path.is_symlink() or path.stat().st_size > _MAX_CONVERTER_PRECHECK_BYTES:
+                continue
+            with open(path, "rb") as handle:
+                data = handle.read(_MAX_CONVERTER_PRECHECK_BYTES)
         except OSError:
             continue
-        if "register_converter" in text:
+        if b"register_converter" in data:
             return True
+    return False
+
+
+def _parsed_may_register_converters(parsed) -> bool:
+    for module in parsed:
+        source = parsed_source(module)
+        if source is not None and "django" not in source and "register_converter" not in source:
+            continue
+        for node in ast.walk(module.tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "django" or alias.name.startswith("django."):
+                        return True
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if mod == "django" or mod.startswith("django."):
+                    return True
+                for alias in node.names:
+                    if alias.name == "register_converter":
+                        return True
     return False
 
 
@@ -392,6 +418,8 @@ def _scan_django_converters(definitions, files, root, progress_callback=None):
     parsed = parse_python_files(
         counted_items(paths, progress_callback, "Reading Python modules", len(paths), path_of=Path)
     )
+    if not _parsed_may_register_converters(parsed):
+        return frozenset(), []
     start_phase(progress_callback, "Django converter indexing")
     index = _DefinitionIndex(definitions, parsed, root)
     if "django" in index.shadowed:

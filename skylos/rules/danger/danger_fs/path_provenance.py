@@ -1164,6 +1164,22 @@ class _Unit:
                 self._push(stack, list(ast.iter_child_nodes(node)), inner, False, node)
                 continue
             self._record(node, scope, top)
+            if isinstance(
+                node,
+                (
+                    ast.Constant,
+                    ast.Name,
+                    ast.Load,
+                    ast.Store,
+                    ast.Del,
+                    ast.Pass,
+                    ast.Break,
+                    ast.Continue,
+                    ast.Global,
+                    ast.Nonlocal,
+                ),
+            ):
+                continue
             self._push(stack, list(ast.iter_child_nodes(node)), scope, False, node)
 
     def _binding_scope(self, scope, name):
@@ -1354,6 +1370,8 @@ class _Project:
         self._subclasses = None
         self._method_families = None
         self._class_statements = {}
+        self._class_member_stmts = {}
+        self._method_writes_by_attr = {}
         self._setattr_calls = {}
         self._site_cache = {}
         self._param_value_active = set()
@@ -2299,14 +2317,34 @@ class _Project:
             return None
         return frozenset(result)
 
+    def _class_members(self, cls):
+        cls_id = id(cls)
+        members = self._class_member_stmts.get(cls_id)
+        if members is not None:
+            return members
+        members = {}
+        for statement in cls.body:
+            if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                members.setdefault(statement.name, []).append(statement)
+            elif isinstance(statement, (ast.Assign, ast.AnnAssign)) and statement.value is not None:
+                targets = getattr(statement, "targets", None) or [statement.target]
+                seen_names = set()
+                for target in targets:
+                    if isinstance(target, ast.Name) and target.id not in seen_names:
+                        seen_names.add(target.id)
+                        members.setdefault(target.id, []).append(statement)
+        self._class_member_stmts[cls_id] = members
+        return members
+
     def _defined_member(self, unit, cls, attr, instance, depth):
         """Values ``cls`` itself defines for ``attr``; False when it defines
         none, None when one is unknown."""
+        statements = self._class_members(cls).get(attr)
+        if not statements:
+            return False
         result = set()
-        found = False
-        for statement in cls.body:
-            if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)) and statement.name == attr:
-                found = True
+        for statement in statements:
+            if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 if _is_property(statement):
                     if not instance:
                         continue
@@ -2319,27 +2357,19 @@ class _Project:
                 bound = (instance and not _is_static(statement)) or _is_classmethod(statement)
                 result.add(_V("fn", unit, statement, bound=bound, extra=(cls,)))
             elif isinstance(statement, (ast.Assign, ast.AnnAssign)):
-                targets = getattr(statement, "targets", None) or [statement.target]
-                if statement.value is not None and any(
-                    isinstance(target, ast.Name) and target.id == attr for target in targets
-                ):
-                    found = True
-                    values = self.values(unit, unit.class_scopes[id(cls)], statement.value, depth + 1)
-                    if values is None:
-                        return None
-                    result |= values
-            elif isinstance(statement, ast.ClassDef) and statement.name == attr:
-                found = True
+                values = self.values(unit, unit.class_scopes[id(cls)], statement.value, depth + 1)
+                if values is None:
+                    return None
+                result |= values
+            elif isinstance(statement, ast.ClassDef):
                 result.add(_V("cls", unit, statement))
-        if not found:
-            return False
         return result
 
     def super_member(self, cls_node, attr, depth):
         order, external = self.mro(cls_node)
         for unit, cls in order[1:]:
-            for statement in cls.body:
-                if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)) and statement.name == attr:
+            for statement in self._class_members(cls).get(attr, ()):
+                if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     return frozenset({_V("fn", unit, statement, bound=not _is_static(statement), extra=(cls,))})
         if external:
             return None
@@ -2356,6 +2386,8 @@ class _Project:
         return cached
 
     def _method_writes(self, attr):
+        if attr in self._method_writes_by_attr:
+            return self._method_writes_by_attr[attr]
         writes = {}
         for unit, target, value, _, scope in self.attr_stores.get(attr, ()):
             if value is None or not isinstance(target.value, ast.Name):
@@ -2366,6 +2398,7 @@ class _Project:
             if owner is not None:
                 key = (unit, owner.node, target.value.id)
                 writes.setdefault(key, []).append((unit, scope, value))
+        self._method_writes_by_attr[attr] = writes
         return writes
 
     def _instance_stores(self, cls_node, attr):
@@ -2390,8 +2423,8 @@ class _Project:
     def init_of(self, cls_node):
         order, _ = self.mro(cls_node)
         for _, cls in order:
-            for statement in cls.body:
-                if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)) and statement.name == "__init__":
+            for statement in self._class_members(cls).get("__init__", ()):
+                if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     return statement
         return None
 

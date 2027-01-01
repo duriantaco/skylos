@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from skylos.deadcode._registration_common import _package_base
-from skylos.deadcode.python_ast import ParsedPythonFile
+from skylos.deadcode.python_ast import ParsedPythonFile, parsed_source
 from skylos.deadcode._reachability_bindings import argument_nodes, bound_names
 
 _EXECUTORS = frozenset({"exec", "eval"})
@@ -246,6 +246,11 @@ def find_exec_namespace_targets(
             continue
         by_module[module] = (parsed, key)
     for module, (parsed, key) in by_module.items():
+        source = parsed_source(parsed)
+        if source is not None and (
+            "globals" not in source or ("exec" not in source and "eval" not in source)
+        ):
+            continue
         star_sources = _star_sources(parsed.tree, module, parsed.path)
         safe_star = len(star_sources) == bound_names(parsed.tree.body).counts[
             "*"

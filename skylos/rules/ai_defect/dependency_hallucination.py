@@ -3205,6 +3205,8 @@ def _build_dependency_context(repo_root, py_files=None):
         # Repository caches are untrusted input, never absence/provider proof.
         "pypi_cache": {},
         "registry_unreachable": False,
+        "registry_failures": 0,
+        "registry_deadline": None,
         "environment_providers": None,
         "environment_inventories": {},
         "dist_modules": {},
@@ -3214,9 +3216,25 @@ def _build_dependency_context(repo_root, py_files=None):
 
 
 def _tracked_pypi_status(name, ctx):
-    status = _check_pypi_status(name, ctx["pypi_cache"])
+    import time
+
+    normalized = _normalize_name(name)
+    cache = ctx["pypi_cache"]
+    if normalized in cache:
+        return cache[normalized]
+    deadline = ctx.get("registry_deadline")
+    if deadline is None:
+        deadline = time.monotonic() + 30.0
+        ctx["registry_deadline"] = deadline
+    if ctx.get("registry_failures", 0) >= 3 or time.monotonic() >= deadline:
+        ctx["registry_unreachable"] = True
+        return "unknown"
+    status = _check_pypi_status(name, cache)
     if status == "unknown":
         ctx["registry_unreachable"] = True
+        ctx["registry_failures"] = ctx.get("registry_failures", 0) + 1
+    else:
+        ctx["registry_failures"] = 0
     return status
 
 

@@ -409,11 +409,29 @@ def plan_cleanup_edit(task: dict[str, Any], root: str | Path) -> dict[str, Any]:
                         "import side effects require manual review; only standard-library import statements are supported"
                     )
                 imported_roots = {alias.name.split(".")[0] for alias in target.names}
-                if any(
-                    path.name in imported_roots
-                    or path.name.removesuffix(".py") in imported_roots
-                    for path in root.rglob("*")
-                ):
+                shadow_skip_dirs = {
+                    ".git",
+                    ".hg",
+                    ".svn",
+                    "node_modules",
+                    ".venv",
+                    "venv",
+                    "__pycache__",
+                    "dist",
+                    "build",
+                    "target",
+                }
+                shadowed = False
+                for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+                    dirnames[:] = [d for d in dirnames if d not in shadow_skip_dirs]
+                    if any(d in imported_roots for d in dirnames) or any(
+                        fname in imported_roots
+                        or fname.removesuffix(".py") in imported_roots
+                        for fname in filenames
+                    ):
+                        shadowed = True
+                        break
+                if shadowed:
                     raise ValueError(
                         "a project module may shadow this standard-library import"
                     )

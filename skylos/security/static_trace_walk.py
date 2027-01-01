@@ -147,7 +147,7 @@ class PredecessorWalker:
             self.graph.limit(
                 "Framework argument binding is not a proof of attacker control."
             )
-        callers = self.index.callers.get(id(scope.node), [])
+        callers = self.index.callers_for(scope)
         for context in reversed(self.actual_contexts):
             if context[0] == id(scope.node):
                 callers = [context[1:]]

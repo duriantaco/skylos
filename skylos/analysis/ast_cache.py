@@ -31,6 +31,9 @@ from __future__ import annotations
 
 import ast
 import functools
+import gc
+import os
+from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -50,15 +53,66 @@ _SAFE_MODE_ARGS = {
     MODE_SAFE_IGNORE_1MB: {"max_bytes": 1_000_000, "errors": "ignore"},
 }
 
+_DEFAULT_MAX_CACHED_TREES = 8192
+_DEFAULT_MAX_CACHED_SOURCES = 16384
+_DEFAULT_MAX_CACHED_SOURCE_BYTES = 256 * 1024 * 1024
+
 _MISSING = object()
 
-_sources: dict[tuple[str, str], str | None] = {}
-_trees: dict[str, dict[str, ast.Module | None]] = {}
+_sources: OrderedDict[tuple[str, str], str | None] = OrderedDict()
+_trees: OrderedDict[str, dict[str, ast.Module | None]] = OrderedDict()
 _source_pool: dict[str, dict[str, str]] = {}
+_source_path_counts: dict[str, int] = {}
 _path_tokens: dict[str, tuple | None] = {}
+_source_byte_sizes: dict[str, int] = {}
+_cached_source_bytes = 0
 _dependent_clears: list[Callable[[], None]] = []
 _run_memo: dict[tuple, object] = {}
 _session_depth = 0
+
+
+def _max_cached_trees() -> int:
+    raw = os.getenv("SKYLOS_AST_CACHE_MAX_TREES")
+    if raw:
+        try:
+            return max(16, int(raw))
+        except ValueError:
+            pass
+    return _DEFAULT_MAX_CACHED_TREES
+
+
+def _evict_tree_if_needed() -> None:
+    limit = _max_cached_trees()
+    if len(_trees) <= limit:
+        return
+    # Evict a batch before clearing id(tree)-keyed dependent caches so a repo
+    # slightly larger than `limit` does not wipe dependent caches on every file.
+    target = max(1, limit - max(1, limit // 4))
+    while len(_trees) > target:
+        _trees.popitem(last=False)
+    for callback in _dependent_clears:
+        callback()
+
+
+def _evict_sources_if_needed() -> None:
+    global _cached_source_bytes
+    while (
+        len(_sources) > _DEFAULT_MAX_CACHED_SOURCES
+        or (
+            _cached_source_bytes > _DEFAULT_MAX_CACHED_SOURCE_BYTES
+            and len(_sources) > 16
+        )
+    ):
+        (evicted_path, _mode), _val = _sources.popitem(last=False)
+        remaining = _source_path_counts.get(evicted_path, 0) - 1
+        if remaining <= 0:
+            _source_path_counts.pop(evicted_path, None)
+            _source_pool.pop(evicted_path, None)
+            _cached_source_bytes = max(
+                0, _cached_source_bytes - _source_byte_sizes.pop(evicted_path, 0)
+            )
+        else:
+            _source_path_counts[evicted_path] = remaining
 
 
 def mode_max_bytes(mode: str) -> int | None:
@@ -115,16 +169,20 @@ def _path_token(path: Path) -> tuple | None:
 
 def _drop_path(key: str) -> None:
     """Forget everything cached for ``key`` after the file changed."""
+    global _cached_source_bytes
     for callback in _dependent_clears:
         callback()
     for cached_key in [entry for entry in _sources if entry[0] == key]:
         del _sources[cached_key]
+    _source_path_counts.pop(key, None)
     _trees.pop(key, None)
     _source_pool.pop(key, None)
+    _cached_source_bytes = max(0, _cached_source_bytes - _source_byte_sizes.pop(key, 0))
 
 
 def load_python_source(path: Path, mode: str) -> str | None:
     """Return the decoded source for ``path`` under ``mode``, or None."""
+    global _cached_source_bytes
     path = Path(path)
     key = str(path)
 
@@ -136,15 +194,27 @@ def load_python_source(path: Path, mode: str) -> str | None:
         _drop_path(key)
         _path_tokens[key] = token
 
-    source = _sources.get((key, mode), _MISSING)
+    cache_key = (key, mode)
+    source = _sources.get(cache_key, _MISSING)
     if source is _MISSING:
         source = _read_source(path, mode)
         if source is not None:
             # Modes differ only in read policy, so they usually decode to
             # equal text; keep one string object per file rather than one
             # per mode.
-            source = _source_pool.setdefault(key, {}).setdefault(source, source)
-        _sources[(key, mode)] = source
+            pool = _source_pool.setdefault(key, {})
+            if source not in pool:
+                pool[source] = source
+                added = len(source)
+                _source_byte_sizes[key] = _source_byte_sizes.get(key, 0) + added
+                _cached_source_bytes += added
+            else:
+                source = pool[source]
+        _sources[cache_key] = source
+        _source_path_counts[key] = _source_path_counts.get(key, 0) + 1
+        _evict_sources_if_needed()
+    else:
+        _sources.move_to_end(cache_key)
     return source
 
 
@@ -157,14 +227,21 @@ def load_python_module(path: Path, mode: str) -> tuple[str | None, ast.Module | 
     source = load_python_source(path, mode)
     if source is None:
         return None, None
-    per_path = _trees.setdefault(str(path), {})
+    key = str(path)
+    per_path = _trees.get(key)
+    if per_path is None:
+        per_path = {}
+        _trees[key] = per_path
+    else:
+        _trees.move_to_end(key)
     tree = per_path.get(source, _MISSING)
     if tree is _MISSING:
         try:
-            tree = ast.parse(source, filename=str(path))
-        except SyntaxError:
+            tree = ast.parse(source, filename=key)
+        except (SyntaxError, RecursionError, MemoryError):
             tree = None
         per_path[source] = tree
+        _evict_tree_if_needed()
     return source, tree
 
 
@@ -212,8 +289,15 @@ def python_ast_cache_session() -> Iterator[None]:
     analyzer run neither inherits stale entries nor drops the run's.
     """
     global _session_depth
+    prev_gc_threshold = None
     if _session_depth == 0:
         clear_python_ast_cache()
+        if gc.isenabled():
+            t0, t1, t2 = gc.get_threshold()
+            target = (max(t0, 50_000), max(t1, 30), max(t2, 30))
+            if target != (t0, t1, t2):
+                prev_gc_threshold = (t0, t1, t2)
+                gc.set_threshold(*target)
     _session_depth += 1
     try:
         yield
@@ -221,6 +305,8 @@ def python_ast_cache_session() -> Iterator[None]:
         _session_depth -= 1
         if _session_depth == 0:
             clear_python_ast_cache()
+            if prev_gc_threshold is not None:
+                gc.set_threshold(*prev_gc_threshold)
 
 
 def in_python_ast_cache_session() -> bool:
@@ -240,10 +326,14 @@ def releases_python_ast_cache(func):
 
 
 def clear_python_ast_cache() -> None:
+    global _cached_source_bytes
     for callback in _dependent_clears:
         callback()
     _sources.clear()
     _trees.clear()
     _source_pool.clear()
+    _source_path_counts.clear()
     _path_tokens.clear()
+    _source_byte_sizes.clear()
+    _cached_source_bytes = 0
     _run_memo.clear()

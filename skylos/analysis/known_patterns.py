@@ -695,6 +695,14 @@ SOFT_PATTERNS = [
 
 
 def matches_pattern(name, pattern):
+    if "?" not in pattern and "[" not in pattern:
+        star = pattern.find("*")
+        if star == -1:
+            return name == pattern
+        if star == len(pattern) - 1:
+            return name.startswith(pattern[:-1])
+        if star == 0 and "*" not in pattern[1:]:
+            return name.endswith(pattern[1:])
     return fnmatch.fnmatchcase(name, pattern)
 
 

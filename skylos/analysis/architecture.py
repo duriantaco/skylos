@@ -476,15 +476,14 @@ def analyze_architecture(
         modularity = intra_package_deps / total_deps if total_deps > 0 else 1.0
 
         instabilities = [m.instability for m in all_metrics if m.total_coupling > 0]
-        instability_variance = (
-            sum(
-                (i - sum(instabilities) / len(instabilities)) ** 2
-                for i in instabilities
+        if instabilities:
+            mean_instability = sum(instabilities) / len(instabilities)
+            instability_variance = (
+                sum((i - mean_instability) ** 2 for i in instabilities)
+                / len(instabilities)
             )
-            / len(instabilities)
-            if instabilities
-            else 0.0
-        )
+        else:
+            instability_variance = 0.0
 
         distances = []
         for m in all_metrics:

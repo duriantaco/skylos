@@ -61,7 +61,10 @@ _TEST_DIRS = frozenset({"test", "tests"})
 _FROM_IMPORT_RE = re.compile(
     r"^[ \t]*from[ \t]+(\.*)(?:(\w[\w.]*))?[ \t]+import\b(.*)$", re.M
 )
-_IMPORT_RE = re.compile(r"^[ \t]*import[ \t]+([\w., \t]+?)[ \t]*(?:#.*)?$", re.M)
+_IMPORT_RE = re.compile(
+    r"^[ \t]*import[ \t]+([\w.][\w.,]*(?:[ \t]+[\w.,]+)*)[ \t]*(?:#[^\r\n]*)?$",
+    re.M,
+)
 
 _DYNAMIC_IMPORT_RE = re.compile(
     r"\b(?:import_module|__import__|spec_from_file_location|load_source|"

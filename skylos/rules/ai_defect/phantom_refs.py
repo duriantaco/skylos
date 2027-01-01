@@ -167,6 +167,7 @@ def scan_repo_phantom_security_references(
         source_has_type_checking=None,
         include_reference_context=False,
         facts=None,
+        source=None,
     ):
         if facts is None:
             facts = _collect_module_facts(
@@ -176,6 +177,7 @@ def scan_repo_phantom_security_references(
                 source_has_type_checking=source_has_type_checking,
                 include_reference_context=include_reference_context,
                 is_package=module_name in package_modules,
+                source=source,
             )
         module_members[module_name] = facts.members
         module_type_checking_members[module_name] = facts.type_checking_members
@@ -201,6 +203,9 @@ def scan_repo_phantom_security_references(
         if facts.has_type_checking_dynamic_getattr:
             type_checking_dynamic_modules.add(module_name)
 
+    loaded_reference_context = set()
+    use_facts_index = active_module_facts_index() is not None
+
     def _ensure_module_loaded(module_name):
         if module_name in module_members:
             return True
@@ -211,6 +216,21 @@ def scan_repo_phantom_security_references(
         if not file_path:
             parse_failures.add(module_name)
             return False
+
+        if not use_facts_index and (not target_paths or file_path in target_paths):
+            source, tree = load_python_module(file_path, MODE_REPLACE)
+            if tree is None:
+                parse_failures.add(module_name)
+                return False
+            _store_module_facts(
+                module_name,
+                tree,
+                source_has_type_checking="TYPE_CHECKING" in source,
+                include_reference_context=True,
+                source=source,
+            )
+            loaded_reference_context.add(module_name)
+            return True
 
         status, facts, _ = plain_module_facts(file_path, module_name, local_modules)
         if facts is None:
@@ -318,12 +338,15 @@ def scan_repo_phantom_security_references(
         if tree is None:
             continue
 
-        _store_module_facts(
-            current_module,
-            tree,
-            source_has_type_checking="TYPE_CHECKING" in source,
-            include_reference_context=True,
-        )
+        if current_module not in loaded_reference_context:
+            _store_module_facts(
+                current_module,
+                tree,
+                source_has_type_checking="TYPE_CHECKING" in source,
+                include_reference_context=True,
+                source=source,
+            )
+            loaded_reference_context.add(current_module)
         ast_index = _ast_index_for(tree)
         parent_map = ast_index.parent_map
         is_package = current_module in package_modules
@@ -696,7 +719,9 @@ def _global_declared_names(node):
     }
 
 
-def _conditionally_bound_names(tree, *, type_checking_mode=False):
+def _conditionally_bound_names(
+    tree, *, type_checking_mode=False, guards=None, may_have_global=True
+):
     """Module names that code may bind although not on every path.
 
     Module facts keep names bound on every path. That is too strong for
@@ -708,7 +733,8 @@ def _conditionally_bound_names(tree, *, type_checking_mode=False):
     """
     if not isinstance(tree, ast.Module):
         return set()
-    guards = type_checking_guard_branches(tree)
+    if guards is None:
+        guards = type_checking_guard_branches(tree)
     names = set()
 
     def bind(found, in_try):
@@ -719,7 +745,8 @@ def _conditionally_bound_names(tree, *, type_checking_mode=False):
         for stmt in statements:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 bind({stmt.name}, in_try)
-                names.update(_global_declared_names(stmt))
+                if may_have_global:
+                    names.update(_global_declared_names(stmt))
             elif isinstance(stmt, ast.Import):
                 bind(
                     {
@@ -1145,6 +1172,7 @@ def plain_module_facts(file_path, module_name, local_modules):
             local_modules,
             source_has_type_checking="TYPE_CHECKING" in source,
             is_package=is_package,
+            source=source,
         )
         return STATUS_OK, facts, None
 
@@ -1174,6 +1202,7 @@ def plain_module_facts(file_path, module_name, local_modules):
         recording,
         source_has_type_checking="TYPE_CHECKING" in source,
         is_package=is_package,
+        source=source,
     )
     payload = _facts_to_payload(facts)
     if payload is not None:
@@ -1260,6 +1289,7 @@ def _collect_module_facts(
     source_has_type_checking=None,
     include_reference_context=False,
     is_package=False,
+    source=None,
 ):
     """Memoized ``_build_module_facts``, shared across rule passes.
 
@@ -1269,10 +1299,27 @@ def _collect_module_facts(
     facts are only ever read by callers, never mutated.
 
     Only the reference-context result is memoized: that is the one both
-    passes ask for. The plain result is built once per module -- the
-    phantom scan's _ensure_module_loaded guards it -- so caching it would
-    hold a second full set of module facts that nothing ever reads again.
+    passes ask for. When a plain call sees a cached reference-context entry
+    for the same tree and local modules, it reuses its module surface with
+    an empty ``type_checking_node_ids`` set instead of re-walking the AST.
     """
+    key = (id(tree), current_module, source_has_type_checking, is_package)
+    cached = _MODULE_FACTS_CACHE.get(key)
+    if cached is not None and cached[0] == local_modules:
+        if include_reference_context:
+            return cached[1]
+        base = cached[1]
+        return _ModuleFacts(
+            members=base.members,
+            type_checking_members=base.type_checking_members,
+            exported_modules=base.exported_modules,
+            type_checking_exported_modules=base.type_checking_exported_modules,
+            has_dynamic_getattr=base.has_dynamic_getattr,
+            has_type_checking_dynamic_getattr=base.has_type_checking_dynamic_getattr,
+            type_checking_node_ids=set(),
+            possible_members=base.possible_members,
+            type_checking_possible_members=base.type_checking_possible_members,
+        )
     if not include_reference_context:
         return _build_module_facts(
             tree,
@@ -1280,12 +1327,9 @@ def _collect_module_facts(
             local_modules,
             source_has_type_checking=source_has_type_checking,
             is_package=is_package,
+            source=source,
         )
 
-    key = (id(tree), current_module, source_has_type_checking, is_package)
-    cached = _MODULE_FACTS_CACHE.get(key)
-    if cached is not None and cached[0] == local_modules:
-        return cached[1]
     facts = _build_module_facts(
         tree,
         current_module,
@@ -1293,6 +1337,7 @@ def _collect_module_facts(
         source_has_type_checking=source_has_type_checking,
         include_reference_context=True,
         is_package=is_package,
+        source=source,
     )
     _MODULE_FACTS_CACHE[key] = (frozenset(local_modules), facts)
     return facts
@@ -1309,6 +1354,7 @@ def _build_module_facts(
     source_has_type_checking=None,
     include_reference_context=False,
     is_package=False,
+    source=None,
 ):
     if not isinstance(tree, ast.Module):
         return _ModuleFacts(
@@ -1350,10 +1396,29 @@ def _build_module_facts(
         )
     else:
         type_checking = runtime.copy()
-    dynamic_namespace = _writes_module_namespace(tree)
-    possible_members = _conditionally_bound_names(tree, type_checking_mode=False)
+    if (
+        source is not None
+        and "globals" not in source
+        and "locals" not in source
+        and "vars" not in source
+    ):
+        dynamic_namespace = False
+    else:
+        dynamic_namespace = _writes_module_namespace(tree)
+    may_have_global = source is None or "global" in source
+    possible_members = _conditionally_bound_names(
+        tree,
+        type_checking_mode=False,
+        guards=type_checking_guards,
+        may_have_global=may_have_global,
+    )
     type_checking_possible_members = (
-        _conditionally_bound_names(tree, type_checking_mode=True)
+        _conditionally_bound_names(
+            tree,
+            type_checking_mode=True,
+            guards=type_checking_guards,
+            may_have_global=may_have_global,
+        )
         if type_checking_guards
         else set(possible_members)
     )

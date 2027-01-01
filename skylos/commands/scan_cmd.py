@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import ExitStack, nullcontext, redirect_stdout
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout
 from types import ModuleType
 from typing import Sequence
 
@@ -35,6 +35,36 @@ _DIFF_FINDING_CATEGORIES = (
     "dependency_vulnerabilities",
     "publisher_change_findings",
 )
+
+
+@contextmanager
+def _scoped_runtime_overrides(args):
+    import os
+
+    updates: dict[str, str] = {}
+    if getattr(args, "jobs", None) is not None:
+        updates["SKYLOS_JOBS"] = str(args.jobs)
+    if getattr(args, "max_file_size", None) is not None:
+        updates["SKYLOS_MAX_FILE_BYTES"] = str(args.max_file_size)
+    if getattr(args, "file_timeout", None) is not None:
+        updates["SKYLOS_FILE_TIMEOUT"] = str(args.file_timeout)
+    if getattr(args, "no_cache", False):
+        updates["SKYLOS_NO_FILE_CACHE"] = "1"
+    if getattr(args, "refresh_cache", False):
+        updates["SKYLOS_REFRESH_FILE_CACHE"] = "1"
+    if not updates:
+        yield
+        return
+    previous = {key: os.environ.get(key) for key in updates}
+    try:
+        os.environ.update(updates)
+        yield
+    finally:
+        for key, old_value in previous.items():
+            if old_value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old_value
 
 
 def _write_scan_output(path: str, text: str) -> None:
@@ -1001,6 +1031,12 @@ def _run_scan_command(
 
     if getattr(args, "scan_publisher_changes", False) or getattr(args, "sca_threat_intel", False):
         args.sca = True
+    if getattr(args, "jobs", None) is not None and args.jobs < 0:
+        parser.error("--jobs must be >= 0 (0 = auto, 1 = sequential)")
+    if getattr(args, "max_file_size", None) is not None and args.max_file_size <= 0:
+        parser.error("--max-file-size must be a positive integer (bytes)")
+    if getattr(args, "file_timeout", None) is not None and args.file_timeout < 0:
+        parser.error("--file-timeout must be >= 0 (seconds; 0 disables timeout)")
     if getattr(args, "no_upload", False):
         # --no-upload always wins over --upload, with or without --gate.
         args.upload = False
@@ -1152,6 +1188,21 @@ def _run_scan_command(
         analysis_profile_summary = None
 
         def call_main_analysis(progress_callback=None):
+            need_bulk_context = bool(
+                args.upload
+                or getattr(args, "ai_review", False)
+                or getattr(args, "interactive", False)
+                or getattr(args, "fix", False)
+                or (args.json and not getattr(args, "json_ci", False))
+            )
+            direct_dict_kwargs = (
+                {
+                    "_return_dict": True,
+                    "_include_bulk_context": need_bulk_context,
+                }
+                if run_analyze is getattr(cli_module, "_REAL_RUN_ANALYZE", None)
+                else {}
+            )
             return run_analyze(
                 scan_path,
                 all_advice=bool(
@@ -1180,6 +1231,7 @@ def _run_scan_command(
                 **report_scope_options,
                 **changed_file_scope_options,
                 **_config_scope_options(args, config),
+                **direct_dict_kwargs,
             )
 
         def run_main_analysis(progress_callback=None):
@@ -1240,14 +1292,17 @@ def _run_scan_command(
         if quiet_analysis_output or not getattr(args, "verbose", False):
             analyzer_logger.setLevel(logging.WARNING)
         try:
-            with redirect_stdout(sys.stderr) if gitlab_output else nullcontext():
+            with (
+                _scoped_runtime_overrides(args),
+                redirect_stdout(sys.stderr) if gitlab_output else nullcontext(),
+            ):
                 result_json = run_main_analysis_with_notice(scan_progress)
         finally:
             analyzer_logger.setLevel(analyzer_logger_level)
 
         if scan_progress is not None:
             scan_progress.reporting()
-        result = json.loads(result_json)
+        result = result_json if isinstance(result_json, dict) else json.loads(result_json)
         del result_json
         if getattr(args, "type_check", False):
             if scan_progress is not None:
@@ -1951,7 +2006,11 @@ def _run_scan_command(
         if args.json:
             # Only JSON output consumes this normalized, independent snapshot.
             # Other formats render output_result and upload the complete result.
-            json_result = dict(result)
+            json_result = (
+                _build_ci_json_payload(result)
+                if getattr(args, "json_ci", False)
+                else dict(result)
+            )
             json_result.pop("provenance_status", None)
             if _skip_provenance and json_result.get("provenance") is None:
                 json_result.pop("provenance", None)

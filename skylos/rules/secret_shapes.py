@@ -150,7 +150,8 @@ _RESOLVER_REFERENCE_RE = re.compile(
 )
 _ENV_NAME_WORD_RE = re.compile(r"[A-Z]+[0-9]{0,2}|[0-9]{1,4}")
 _ENV_NAME_LIST_RE = re.compile(
-    r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+(?:\s*[,; ]\s*[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)*"
+    r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+"
+    r"(?:(?:\s*[,;]\s*|[\t\r\n\f\v]* \s*)[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)*"
 )
 _LOCATION_KEY_SUFFIXES = (
     "url",
@@ -256,6 +257,34 @@ def names_a_credential(text: str) -> bool:
     return bool(_CREDENTIAL_NAME_RE.search(text))
 
 
+_URL_PATH_PREFIX_RE = re.compile(r"https?://[^\s'\"`?#]*/$")
+_URL_TOKEN_BOUNDARY_CHARS = frozenset("/?#'\"` \t\r\n\f\v")
+_MAX_URL_PREFIX_WINDOW = 512
+_MAX_URL_TOKEN_OCCURRENCES = 64
+
+
+def _token_is_url_path_segment(lines: list[str], token: str) -> bool:
+    token_len = len(token)
+    for other in lines:
+        if "://" not in other or token not in other:
+            continue
+        pos = 0
+        seen = 0
+        while seen < _MAX_URL_TOKEN_OCCURRENCES:
+            idx = other.find(token, pos)
+            if idx == -1:
+                break
+            seen += 1
+            end = idx + token_len
+            if end == len(other) or other[end] in _URL_TOKEN_BOUNDARY_CHARS:
+                if idx > 0 and other[idx - 1] == "/":
+                    window_start = max(0, idx - _MAX_URL_PREFIX_WINDOW)
+                    if _URL_PATH_PREFIX_RE.search(other[window_start:idx]):
+                        return True
+            pos = idx + 1
+    return False
+
+
 def public_identifier_evidence(lines: list[str], line: str, token: str, start: int) -> str | None:
     """Why an unkeyed high-entropy value looks like a public identifier, or
     None. This is evidence for hiding a finding by default, never for
@@ -280,13 +309,7 @@ def public_identifier_evidence(lines: list[str], line: str, token: str, start: i
             return f"value of the non-credential parameter '{name}'"
     if is_character_table(token):
         return "each character appears once: an encoding alphabet"
-    path_segment = re.compile(
-        r"https?://[^\s'\"`?#]*/" + re.escape(token) + r"(?=$|[/?#'\"`\s])"
-    )
-    if any(
-        "://" in other and token in other and path_segment.search(other)
-        for other in lines
-    ):
+    if _token_is_url_path_segment(lines, token):
         return "a path segment of a URL in this file"
     return None
 
@@ -460,9 +483,10 @@ def is_alphabet_permutation(token: str) -> bool:
 
 
 _ALPHABET_CONTEXT_RE = re.compile(
-    r"(?i)[A-Za-z0-9_]*(?:alphabet|charset)[A-Za-z0-9_]*(?:::[A-Za-z0-9_]+)*"
+    r"(?i)(?<![A-Za-z0-9_])[A-Za-z0-9_]*(?:alphabet|charset)[A-Za-z0-9_]*(?:::[A-Za-z0-9_]+)*"
     r"\s*(?:\(|(?::\s*[^=;(]+)?=)\s*$"
 )
+_ALPHABET_CONTEXT_WINDOW = 512
 
 
 def is_declared_alphabet(line: str, start: int, end: int, token: str) -> bool:
@@ -475,7 +499,8 @@ def is_declared_alphabet(line: str, start: int, end: int, token: str) -> bool:
         return False
     if line[end] != line[start - 1] or not is_alphabet_permutation(token):
         return False
-    return bool(_ALPHABET_CONTEXT_RE.search(line[: start - 1]))
+    prefix = line[max(0, start - 1 - _ALPHABET_CONTEXT_WINDOW) : start - 1]
+    return bool(_ALPHABET_CONTEXT_RE.search(prefix))
 
 
 def is_prose(token: str) -> bool:

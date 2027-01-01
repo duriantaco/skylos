@@ -81,6 +81,8 @@ def scope_bindings(body, inherited=(), arguments=None) -> dict[str, str | None]:
                 name = alias.asname or alias.name
                 if alias.name != "*" and counts[name] == 1:
                     result[name] = f"{statement.module}.{alias.name}"
+    if not any(value is not None for value in result.values()):
+        return result
     for statement in body:
         for child in ast.walk(statement):
             if isinstance(child, (ast.Attribute, ast.Subscript)) and isinstance(
@@ -254,22 +256,49 @@ def _compute_deprecation_facts(
             arguments = None
             if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 arguments = statement.args
+            has_nested = any(
+                isinstance(
+                    child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+                )
+                for child in statement.body
+            )
+            may_warn = False
+            if arguments is not None:
+                for idx, child in enumerate(statement.body):
+                    if (
+                        idx == 0
+                        and isinstance(child, ast.Expr)
+                        and isinstance(child.value, ast.Constant)
+                        and isinstance(child.value.value, str)
+                    ):
+                        continue
+                    if isinstance(child, (ast.Import, ast.ImportFrom)):
+                        continue
+                    may_warn = isinstance(child, ast.Expr) and isinstance(
+                        child.value, ast.Call
+                    )
+                    break
+            if not has_nested and not may_warn:
+                if marked:
+                    deprecated.add((statement.lineno, statement.name))
+                continue
             body_bindings = inherited
             if arguments is not None and function_globals is not None:
                 # A method does not capture its class body's namespace.
                 body_bindings = function_globals
             local = scope_bindings(statement.body, body_bindings, arguments)
-            if arguments is not None and _leading_warning(
-                statement.body, local, filename
-            ):
+            if may_warn and _leading_warning(statement.body, local, filename):
                 marked = True
             if marked:
                 deprecated.add((statement.lineno, statement.name))
-            if isinstance(statement, ast.ClassDef):
-                enclosing = inherited if function_globals is None else function_globals
-                visit(statement.body, local, enclosing)
-            else:
-                visit(statement.body, local)
+            if has_nested:
+                if isinstance(statement, ast.ClassDef):
+                    enclosing = (
+                        inherited if function_globals is None else function_globals
+                    )
+                    visit(statement.body, local, enclosing)
+                else:
+                    visit(statement.body, local)
 
     visit(tree.body, module_bindings)
     return _leading_warning(

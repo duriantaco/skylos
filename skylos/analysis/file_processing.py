@@ -5,7 +5,6 @@ import json
 import logging
 import os
 import traceback
-from pathlib import Path
 
 from skylos.analysis.finding_filter import partition_inline_ignored_findings
 from skylos.analysis.python_imports import PythonImports
@@ -82,21 +81,85 @@ from skylos.rules.quality.test_reliability import (
 from skylos.rules.quality.unreachable import UnreachableCodeRule
 from skylos.rules.secrets import SECRET_CONFIG_SUFFIXES
 from skylos.rules.vibe_dictionary import build_vibe_dictionary
-from skylos.visitors.languages.csharp import scan_csharp_file
-from skylos.visitors.languages.cpp import (
-    CPP_HEADER_EXTS,
-    CPP_SOURCE_EXTS,
-    scan_cpp_file,
+
+CPP_SOURCE_EXTS = (".cpp", ".cc", ".cxx")
+CPP_HEADER_EXTS = (".hpp", ".hh", ".hxx")
+PHP_SOURCE_EXTS = (
+    ".php",
+    ".module",
+    ".install",
+    ".inc",
+    ".theme",
+    ".profile",
+    ".engine",
 )
-from skylos.visitors.languages.dart import scan_dart_file
-from skylos.visitors.languages.go import scan_go_file
-from skylos.visitors.languages.java import scan_java_file
-from skylos.visitors.languages.kotlin import scan_kotlin_file
-from skylos.visitors.languages.php import PHP_SOURCE_EXTS, scan_php_file
-from skylos.visitors.languages.rust import scan_rust_file
-from skylos.visitors.languages.ruby import scan_ruby_file
-from skylos.visitors.languages.shell import SHELL_SOURCE_EXTS, scan_shell_file
-from skylos.visitors.languages.typescript import scan_typescript_file
+SHELL_SOURCE_EXTS = (".sh", ".bash", ".zsh", ".ksh", ".bats")
+
+
+def scan_csharp_file(*args, **kwargs):
+    from skylos.visitors.languages.csharp import scan_csharp_file as _impl
+
+    return _impl(*args, **kwargs)
+
+
+def scan_cpp_file(*args, **kwargs):
+    from skylos.visitors.languages.cpp import scan_cpp_file as _impl
+
+    return _impl(*args, **kwargs)
+
+
+def scan_dart_file(*args, **kwargs):
+    from skylos.visitors.languages.dart import scan_dart_file as _impl
+
+    return _impl(*args, **kwargs)
+
+
+def scan_go_file(*args, **kwargs):
+    from skylos.visitors.languages.go import scan_go_file as _impl
+
+    return _impl(*args, **kwargs)
+
+
+def scan_java_file(*args, **kwargs):
+    from skylos.visitors.languages.java import scan_java_file as _impl
+
+    return _impl(*args, **kwargs)
+
+
+def scan_kotlin_file(*args, **kwargs):
+    from skylos.visitors.languages.kotlin import scan_kotlin_file as _impl
+
+    return _impl(*args, **kwargs)
+
+
+def scan_php_file(*args, **kwargs):
+    from skylos.visitors.languages.php import scan_php_file as _impl
+
+    return _impl(*args, **kwargs)
+
+
+def scan_rust_file(*args, **kwargs):
+    from skylos.visitors.languages.rust import scan_rust_file as _impl
+
+    return _impl(*args, **kwargs)
+
+
+def scan_ruby_file(*args, **kwargs):
+    from skylos.visitors.languages.ruby import scan_ruby_file as _impl
+
+    return _impl(*args, **kwargs)
+
+
+def scan_shell_file(*args, **kwargs):
+    from skylos.visitors.languages.shell import scan_shell_file as _impl
+
+    return _impl(*args, **kwargs)
+
+
+def scan_typescript_file(*args, **kwargs):
+    from skylos.visitors.languages.typescript import scan_typescript_file as _impl
+
+    return _impl(*args, **kwargs)
 
 
 logger = logging.getLogger("Skylos")

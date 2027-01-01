@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath
 
+from skylos.analysis.ast_cache import MODE_STRICT, load_python_module
 from skylos.core.file_discovery import discover_source_files
 from skylos.core.safe_cache_io import read_text_no_symlink
 from skylos.deadcode.script_names import used_names
@@ -103,6 +104,7 @@ _DOM_EVENT_ATTRIBUTES = (
     "search|select|submit|toggle|touchend|touchmove|touchstart|transitionend|"
     "unload|wheel"
 )
+_DOM_EVENT_ATTRIBUTE_SET = frozenset(_DOM_EVENT_ATTRIBUTES.split("|"))
 _PYTHON_EVENT_HANDLER_RE = re.compile(
     rf"""\bon(?:{_DOM_EVENT_ATTRIBUTES})\s*=\s*\\?"""
     r"""(?:"(?P<double>[^"\n]*?)\\?"|'(?P<single>[^'\n]*?)\\?')""",
@@ -256,10 +258,12 @@ def collect_browser_event_handler_refs(
     template_files: list[Path] = []
     external_summaries = {}
     template_names: dict[Path, set[str]] = {}
-    monorepo_resolver = _build_ts_monorepo_resolver(root)
+    monorepo_resolver = None
     source_files = list(source_files)
     scanned_scripts = _scanned_js_files(root, source_files)
-    static_asset_index = _build_static_asset_index(root, scanned_scripts)
+    static_asset_index = (
+        _build_static_asset_index(root, scanned_scripts) if scanned_scripts else {}
+    )
 
     reference_files = list(
         _iter_browser_reference_files(root, source_files, exclude_folders)
@@ -274,6 +278,8 @@ def collect_browser_event_handler_refs(
             source = _strip_template_comments(source)
 
         if file_path.suffix.lower() in _MDX_SUFFIXES:
+            if monorepo_resolver is None:
+                monorepo_resolver = _build_ts_monorepo_resolver(root)
             for name, target_file in extract_mdx_component_refs(
                 root,
                 file_path,
@@ -332,46 +338,50 @@ def collect_browser_event_handler_refs(
 
     # Python strings count only in JavaScript-consuming positions, and only
     # for classic scripts that the project actually loads into a page.
-    if not scanned_scripts:
-        return refs
-    names, patterns = _python_string_browser_names(root, source_files, source_cache)
-    project_index = None
-    if any(
+    if not scanned_scripts or not any(
         Path(path).suffix.lower() in _PYTHON_SOURCE_SUFFIXES for path in source_files
     ):
-        from skylos.deadcode.python_browser_effects import project_browser_names
-        from skylos.deadcode.python_project_sources import ProjectSourceIndex
+        return refs
+    classic_scripts: set[Path] = set()
+    classic_script_globals: dict[Path, set[str]] = {}
+    for script_file in sorted(scanned_scripts):
+        if script_file.suffix.lower() in _MODULE_ONLY_SUFFIXES:
+            continue
+        source = _read_text(root, script_file, source_cache)
+        if source is None or not _is_classic_script(source):
+            continue
+        script_globals = _top_level_browser_names(source)
+        if script_globals:
+            classic_scripts.add(script_file)
+            classic_script_globals[script_file] = script_globals
+    if not classic_scripts:
+        return refs
+    names, patterns = _python_string_browser_names(root, source_files, source_cache)
+    from skylos.deadcode.python_browser_effects import (
+        project_browser_names,
+        project_script_entry_files,
+    )
+    from skylos.deadcode.python_project_sources import shared_project_source_index
 
-        project_index = ProjectSourceIndex(root, source_files)
-        project_names, project_patterns = project_browser_names(project_index)
-        names.update(project_names)
-        patterns.update(project_patterns)
+    project_index = shared_project_source_index(root, source_files)
+    project_names, project_patterns = project_browser_names(project_index)
+    names.update(project_names)
+    patterns.update(project_patterns)
     if names or patterns:
         loaded_scripts = _python_loaded_classic_scripts(
             root,
             source_files,
             source_cache,
-            scanned_scripts,
+            classic_scripts,
             static_asset_index,
             template_files,
         )
-        if project_index is not None:
-            from skylos.deadcode.python_browser_effects import (
-                project_script_entry_files,
-            )
-
-            loaded_scripts.update(
-                project_script_entry_files(project_index, classic_only=True)
-                & scanned_scripts
-            )
+        loaded_scripts.update(
+            project_script_entry_files(project_index, classic_only=True) & classic_scripts
+        )
         globals_by_name: dict[str, list[Path]] = {}
         for script_file in sorted(loaded_scripts):
-            if script_file.suffix.lower() in _MODULE_ONLY_SUFFIXES:
-                continue
-            source = _read_text(root, script_file, source_cache)
-            if source is None or not _is_classic_script(source):
-                continue
-            for name in _top_level_browser_names(source):
+            for name in classic_script_globals.get(script_file, ()):
                 globals_by_name.setdefault(name, []).append(script_file)
         matcher = _compile_name_patterns(patterns)
         for name, script_files in sorted(globals_by_name.items()):
@@ -505,6 +515,39 @@ def _top_level_browser_names(source: str) -> set[str]:
     return names
 
 
+_HTML_START_TAG_RE = re.compile(r"<[A-Za-z]")
+_BROWSER_HTML_HINT_RE = re.compile(
+    rf"(?:<script\b|javascript:|\b(?:href|src|action)\s*=|\bon(?:{_DOM_EVENT_ATTRIBUTES})\b)",
+    re.IGNORECASE,
+)
+
+
+def _may_contain_browser_html(text: str) -> bool:
+    if "<" not in text:
+        return False
+    return bool(
+        _HTML_START_TAG_RE.search(text) and _BROWSER_HTML_HINT_RE.search(text)
+    )
+
+
+def _html_templates_by_scope(tree: ast.Module) -> dict[int, list[str]]:
+    """Keep decoded markup and dynamic templates whose contents are unknown."""
+    scopes: list[ast.AST] = [tree]
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            scopes.append(stmt)
+    by_scope: dict[int, list[str]] = {}
+    for scope in scopes:
+        matched = [
+            template
+            for template in _python_string_templates(scope)
+            if _PLACEHOLDER in template or _may_contain_browser_html(template)
+        ]
+        if matched:
+            by_scope[id(scope)] = matched
+    return by_scope
+
+
 def _python_string_browser_names(
     root: Path, source_files, source_cache: dict[Path, str]
 ) -> tuple[set[str], set[str]]:
@@ -515,25 +558,29 @@ def _python_string_browser_names(
         if file_path.suffix.lower() not in _PYTHON_SOURCE_SUFFIXES:
             continue
         source = _read_text(root, file_path, source_cache)
-        if not source:
+        if not source or ("'" not in source and '"' not in source):
             continue
-        try:
-            tree = ast.parse(source)
-        except (SyntaxError, ValueError, RecursionError):
-            continue
-        if not any(
-            isinstance(node, ast.JoinedStr)
-            or (isinstance(node, ast.Constant) and isinstance(node.value, str))
-            for node in ast.walk(tree)
-        ):
+        cached_source, tree = load_python_module(file_path, MODE_STRICT)
+        if cached_source != source or tree is None:
+            try:
+                tree = ast.parse(source)
+            except (SyntaxError, ValueError, RecursionError):
+                continue
+        templates_by_scope = _html_templates_by_scope(tree)
+        if not templates_by_scope:
             continue
         from skylos.deadcode.python_source_proofs import (
             _PythonReferenceProof,
         )
 
         proof = _PythonReferenceProof(tree, root, file_path)
+        seen_scopes: set[int] = set()
         for scope, _bindings in proof.contexts():
-            for template in _python_string_templates(scope):
+            scope_id = id(scope)
+            if scope_id in seen_scopes:
+                continue
+            seen_scopes.add(scope_id)
+            for template in templates_by_scope.get(scope_id, ()):
                 parser = _PythonBrowserCode()
                 try:
                     parser.feed(template)
@@ -545,6 +592,14 @@ def _python_string_browser_names(
     return names, patterns
 
 
+def _is_string_template_node(node: ast.AST) -> bool:
+    if isinstance(node, ast.Constant):
+        return isinstance(node.value, str)
+    if isinstance(node, ast.JoinedStr):
+        return True
+    return isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add)
+
+
 def _python_string_templates(tree: ast.AST):
     """Each string a Python expression builds, computed parts as placeholders.
 
@@ -552,12 +607,18 @@ def _python_string_templates(tree: ast.AST):
     """
     from skylos.deadcode.python_source_proofs import _scope_nodes
 
-    nodes = list(_scope_nodes(tree))
+    candidates: list[ast.AST] = []
     skipped: set[int] = set()
-    for node in nodes:
-        if isinstance(node, ast.Expr) and _string_parts(node.value) is not None:
-            skipped.update(id(part) for part in _string_nodes(node.value))
-    for node in nodes:
+    for node in _scope_nodes(tree):
+        if isinstance(node, ast.Expr):
+            if (
+                _is_string_template_node(node.value)
+                and _string_parts(node.value) is not None
+            ):
+                skipped.update(id(part) for part in _string_nodes(node.value))
+        elif _is_string_template_node(node):
+            candidates.append(node)
+    for node in candidates:
         if id(node) in skipped:
             continue
         parts = _string_parts(node)
@@ -704,7 +765,7 @@ class _PythonBrowserCode(HTMLParser):
         for name, value in attrs:
             if not value:
                 continue
-            if name.startswith("on") and name[2:] in _DOM_EVENT_ATTRIBUTES.split("|"):
+            if name.startswith("on") and name[2:] in _DOM_EVENT_ATTRIBUTE_SET:
                 self.code.append(value)
             elif name in {
                 "href",

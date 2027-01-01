@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
-from skylos.deadcode.python_ast import ParsedPythonFile
+from skylos.deadcode.python_ast import ParsedPythonFile, parsed_source
 
 
 _PLUGIN_TARGET_RE = re.compile(
@@ -57,6 +57,13 @@ def find_literal_plugin_registry_targets(
     definitions: dict[str, Any],
     parsed_files: Sequence[ParsedPythonFile],
 ) -> list[Any]:
+    parsed_list = list(parsed_files)
+    if not any(
+        source is None or ("importlib" in source and "getattr" in source)
+        for parsed in parsed_list
+        for source in (parsed_source(parsed),)
+    ):
+        return []
     resolved_files: dict[Path, str] = {}
     definitions_by_name = _definitions_by_name(definitions)
     definitions_by_file_simple = _definitions_by_file_simple(
@@ -65,7 +72,7 @@ def find_literal_plugin_registry_targets(
     definitions_by_file_line = _definitions_by_file_line(definitions, resolved_files)
 
     registries = _collect_literal_plugin_registries(
-        parsed_files,
+        parsed_list,
         definitions_by_file_simple,
         definitions_by_name,
         resolved_files,
@@ -78,7 +85,7 @@ def find_literal_plugin_registry_targets(
         return []
 
     live_registries = _collect_live_plugin_registry_uses(
-        parsed_files,
+        parsed_list,
         definitions_by_file_simple,
         definitions_by_file_line,
         set(registries),
@@ -255,6 +262,9 @@ def _collect_live_plugin_registry_uses(
 ) -> set[str]:
     live_registries: set[str] = set()
     for parsed in parsed_files:
+        source = parsed_source(parsed)
+        if source is not None and ("importlib" not in source or "getattr" not in source):
+            continue
         try:
             file_key = _resolved_file(parsed.path, resolved_files)
         except OSError:

@@ -306,12 +306,20 @@ class ModuleExecutionProof:
             key = self.keys.get((callee.path, callee.node.lineno))
             if key:
                 self.source_called.add(key)
+                callee_bound = None
                 for name, value in supplied.items():
-                    if name in bound_names(callee.node.body).counts:
+                    loaded_paths = [
+                        item.path
+                        for item in alternatives(value)
+                        if isinstance(item, LoadedModule)
+                    ]
+                    if not loaded_paths:
                         continue
-                    for item in alternatives(value):
-                        if isinstance(item, LoadedModule):
-                            self.receivers.setdefault((key, name), set()).add(item.path)
+                    if callee_bound is None:
+                        callee_bound = bound_names(callee.node.body).counts
+                    if name in callee_bound:
+                        continue
+                    self.receivers.setdefault((key, name), set()).update(loaded_paths)
             identity = (callee.path, callee.node.lineno)
             if identity not in self.contracts:
                 tree = self.index.trees.get(callee.path)

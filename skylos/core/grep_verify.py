@@ -1085,7 +1085,10 @@ def _grep_verify_findings_parallel(
     finally:
         for future in pending:
             future.cancel()
-        executor.shutdown(wait=True, cancel_futures=True)
+        executor.shutdown(
+            wait=not (pending and time.monotonic() >= deadline),
+            cancel_futures=True,
+        )
 
     if incomplete_reason is None and verified_count != candidate_count:
         incomplete_reason = (

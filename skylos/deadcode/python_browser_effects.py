@@ -40,7 +40,7 @@ def _script_path(index, value):
     return None
 
 
-def project_script_entry_files(index, *, classic_only=False):
+def project_script_entry_files(index, *, classic_only=False, base_only=False):
     from skylos.visitors.languages.typescript.file_references import (
         _ScriptSources,
     )
@@ -48,7 +48,12 @@ def project_script_entry_files(index, *, classic_only=False):
 
     found = set()
     list(index.contexts())
-    for text in index.rendered_html:
+    html_items = index.rendered_html
+    if base_only:
+        base_len = getattr(index, "_base_rendered_html_len", None)
+        if base_len is not None:
+            html_items = html_items[:base_len]
+    for text in html_items:
         parser = _ScriptSources()
         try:
             parser.feed(text)
@@ -68,10 +73,11 @@ def project_script_entry_files(index, *, classic_only=False):
 def _consume_html(text, names, patterns):
     from skylos.deadcode.browser_refs import (
         _PythonBrowserCode,
+        _may_contain_browser_html,
         _template_browser_names,
     )
 
-    if not isinstance(text, str):
+    if not isinstance(text, str) or not _may_contain_browser_html(text):
         return
     parser = _PythonBrowserCode()
     try:
@@ -102,6 +108,7 @@ def project_browser_names(index):
         _GRADIO_COMPONENTS,
         _GRADIO_EVENTS,
         _PythonBrowserCode,
+        _may_contain_browser_html,
         _python_string_templates,
         _template_browser_names,
     )
@@ -173,6 +180,8 @@ def project_browser_names(index):
             continue
         seen_owners.add(id(owner))
         for template in _python_string_templates(owner):
+            if not _may_contain_browser_html(template):
+                continue
             parser = _PythonBrowserCode()
             try:
                 parser.feed(template)

@@ -324,10 +324,12 @@ def mark_direct_call_parameters(definitions: dict[str, Any], report: Any) -> Non
         if definition.type in {"function", "method"}
         and str(definition.filename).lower().endswith(_PYTHON_SOURCE_SUFFIXES)
     )
-    as_function, on_self = report.direct_call_sites(set(by_owner))
-    for name, parameters in by_owner.items():
-        if defined[name] != 1:
-            continue
+    unique_owners = {name for name in by_owner if defined[name] == 1}
+    if not unique_owners:
+        return
+    as_function, on_self = report.direct_call_sites(unique_owners)
+    for name in unique_owners:
+        parameters = by_owner[name]
         owner = definitions[parameters[0].name.rpartition(".")[0]]
         if owner.type == "method":
             callers_in_view = name in on_self

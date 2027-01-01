@@ -27,29 +27,80 @@ def namespace_name(class_name: str, name: str) -> str:
 class ScopeBindings(dict):
     """Bindings in a lexical scope, including Python's class-name mangling."""
 
+    __slots__ = ("class_name", "_prefix")
+
     def __init__(self, values=(), *, class_name: str = "") -> None:
         super().__init__()
         self.class_name = class_name
-        self.update(values)
+        prefix = class_name.lstrip("_")
+        self._prefix = f"_{prefix}" if prefix else ""
+        if values:
+            self.update(values)
 
     def __contains__(self, name):
-        return super().__contains__(namespace_name(self.class_name, name))
+        if (
+            self._prefix
+            and isinstance(name, str)
+            and name.startswith("__")
+            and not name.endswith("__")
+        ):
+            name = self._prefix + name
+        return dict.__contains__(self, name)
 
     def __getitem__(self, name):
-        return super().__getitem__(namespace_name(self.class_name, name))
+        if (
+            self._prefix
+            and isinstance(name, str)
+            and name.startswith("__")
+            and not name.endswith("__")
+        ):
+            name = self._prefix + name
+        return dict.__getitem__(self, name)
 
     def __setitem__(self, name, value):
-        super().__setitem__(namespace_name(self.class_name, name), value)
+        if (
+            self._prefix
+            and isinstance(name, str)
+            and name.startswith("__")
+            and not name.endswith("__")
+        ):
+            name = self._prefix + name
+        dict.__setitem__(self, name, value)
 
     def get(self, name, default=None):
-        return super().get(namespace_name(self.class_name, name), default)
+        if (
+            self._prefix
+            and isinstance(name, str)
+            and name.startswith("__")
+            and not name.endswith("__")
+        ):
+            name = self._prefix + name
+        return dict.get(self, name, default)
 
     def update(self, values):
-        for name, value in dict(values).items():
-            self[name] = value
+        if not self._prefix or (
+            isinstance(values, ScopeBindings) and values._prefix == self._prefix
+        ):
+            dict.update(self, values)
+            return
+        items = values.items() if isinstance(values, dict) else dict(values).items()
+        prefix = self._prefix
+        for name, value in items:
+            if (
+                isinstance(name, str)
+                and name.startswith("__")
+                and not name.endswith("__")
+            ):
+                dict.__setitem__(self, prefix + name, value)
+            else:
+                dict.__setitem__(self, name, value)
 
     def copy(self):
-        return ScopeBindings(self, class_name=self.class_name)
+        cloned = ScopeBindings.__new__(ScopeBindings)
+        cloned.class_name = self.class_name
+        cloned._prefix = self._prefix
+        dict.update(cloned, self)
+        return cloned
 
 
 @dataclass
@@ -60,6 +111,7 @@ class ModuleInfo:
     bindings: Bindings = field(default_factory=dict)
     functions: dict[int, str] = field(default_factory=dict)
     optional_imports: Bindings = field(default_factory=dict)
+    source: str | None = field(default=None, compare=False, repr=False)
 
 
 class BoundNames(ast.NodeVisitor):
@@ -134,7 +186,31 @@ _BOUND_NAMES_CACHE: WeakKeyDictionary[
 ] = WeakKeyDictionary()
 
 
-_LEAF_AST_TYPES = frozenset({ast.Constant, ast.Load, ast.Store, ast.Del})
+_LEAF_AST_TYPES = (
+    ast.Constant,
+    ast.expr_context,
+    ast.operator,
+    ast.unaryop,
+    ast.cmpop,
+    ast.boolop,
+    ast.Pass,
+    ast.Break,
+    ast.Continue,
+)
+
+
+def _push_non_leaf_children(node: ast.AST, stack: list[ast.AST]) -> None:
+    for field_name in node._fields:
+        value = getattr(node, field_name, None)
+        if isinstance(value, list):
+            stack.extend(
+                item
+                for item in value
+                if isinstance(item, ast.AST) and not isinstance(item, _LEAF_AST_TYPES)
+            )
+            continue
+        if isinstance(value, ast.AST) and not isinstance(value, _LEAF_AST_TYPES):
+            stack.append(value)
 
 
 def _collect_func_def(node, counts: Counter[str], stack: list[ast.AST]) -> bool:
@@ -183,14 +259,14 @@ def _collect_scope_decl(node, counts: Counter[str], _stack: list[ast.AST]) -> bo
 def _collect_named_binder(node, counts: Counter[str], stack: list[ast.AST]) -> bool:
     if node.name:
         counts[node.name] += 1
-    stack.extend(ast.iter_child_nodes(node))
+    _push_non_leaf_children(node, stack)
     return False
 
 
 def _collect_match_mapping(node, counts: Counter[str], stack: list[ast.AST]) -> bool:
     if node.rest:
         counts[node.rest] += 1
-    stack.extend(ast.iter_child_nodes(node))
+    _push_non_leaf_children(node, stack)
     return False
 
 
@@ -223,14 +299,14 @@ def _collect_bound_names(nodes: Sequence[ast.AST]) -> tuple[dict[str, int], bool
             if isinstance(node.ctx, (ast.Store, ast.Del)):
                 counts[node.id] += 1
             continue
-        if node_type in leaf_types:
+        if isinstance(node, leaf_types):
             continue
         handler = handlers.get(node_type)
         if handler is not None:
             if handler(node, counts, stack):
                 scope_writes = True
             continue
-        stack.extend(ast.iter_child_nodes(node))
+        _push_non_leaf_children(node, stack)
     return dict(counts), scope_writes
 
 

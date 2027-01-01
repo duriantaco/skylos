@@ -16,6 +16,10 @@ class _ProofLimit(Exception):
     pass
 
 
+_MAX_PROVIDER_FILES = 2048
+_MAX_PROVIDER_NODES = 1_500_000
+
+
 def _eager_returns(function):
     """Collect return sites or identify a body deferred until await/iteration."""
     if isinstance(function, ast.AsyncFunctionDef):
@@ -49,6 +53,8 @@ class _StatementBlock:
 
 class _ProviderCalls(_RegistrationReceivers):
     def __init__(self, definitions, parsed_files):
+        if len(parsed_files) > _MAX_PROVIDER_FILES:
+            raise _ProofLimit
         super().__init__(definitions, parsed_files)
         self.steps = 0
         self.django_lookups = None
@@ -56,6 +62,8 @@ class _ProviderCalls(_RegistrationReceivers):
         self.blocks = {}
         for parsed in parsed_files:
             self.prepare(parsed)
+            if len(self.parents) > _MAX_PROVIDER_NODES:
+                raise _ProofLimit
 
     def step(self):
         self.steps += 1

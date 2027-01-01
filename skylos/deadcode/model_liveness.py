@@ -21,6 +21,7 @@ from skylos.deadcode._reachability_bindings import (
 )
 from skylos.deadcode.django_form_fields import declared_form_fields
 from skylos.deadcode.framework_liveness import _module_name
+from skylos.deadcode.python_ast import parsed_source
 from skylos.deadcode.python_import_roots import ModuleAliases
 from skylos.deadcode.python_proofs import qualified_name
 
@@ -452,6 +453,12 @@ def _sqlalchemy_member(member, expand):
 
 def _imports_model_framework(parsed_files):
     for parsed in parsed_files:
+        source = parsed_source(parsed)
+        # Python normalizes non-ASCII identifiers before building the AST.
+        if source is not None and source.isascii() and not any(
+            name in source for name in _FRAMEWORKS
+        ):
+            continue
         for node in ast.walk(parsed.tree):
             if isinstance(node, ast.Import):
                 if any(

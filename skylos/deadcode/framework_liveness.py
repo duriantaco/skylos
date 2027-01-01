@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from skylos.analysis.progress import counted_items, start_phase
-from skylos.deadcode.python_ast import ParsedPythonFile
+from skylos.deadcode.python_ast import ParsedPythonFile, parsed_source
 
 
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -58,6 +58,10 @@ def find_framework_entrypoint_targets(
         parsed, progress_callback, "framework callbacks", len(parsed),
         path_of=attrgetter("path"),
     ):
+        if not index.has_celery:
+            source = parsed_source(module)
+            if source is not None and "django" not in source and "celery" not in source:
+                continue
         scanner = _FrameworkScanner(module, index)
         for definition, reason in scanner.collect():
             found[(id(definition), reason)] = (definition, reason)
@@ -101,25 +105,40 @@ def find_framework_entrypoint_targets(
 
 
 def _bound_names(node: ast.AST) -> set[str]:
-    if isinstance(node, (ast.Import, ast.ImportFrom)):
-        return {alias.asname or alias.name.split(".", 1)[0] for alias in node.names}
-    if isinstance(node, (*_FUNCTIONS, ast.ClassDef)):
-        return {node.name}
-    names = set()
-    for child in ast.iter_child_nodes(node):
-        if isinstance(child, ast.Name) and isinstance(child.ctx, (ast.Store, ast.Del)):
-            names.add(child.id)
-        elif not isinstance(child, ast.Lambda):
-            names.update(_bound_names(child))
+    names: set[str] = set()
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, (ast.Import, ast.ImportFrom)):
+            for alias in current.names:
+                names.add(alias.asname or alias.name.split(".", 1)[0])
+        elif isinstance(current, (*_FUNCTIONS, ast.ClassDef)):
+            names.add(current.name)
+        else:
+            for child in ast.iter_child_nodes(current):
+                if isinstance(child, ast.Name) and isinstance(
+                    child.ctx, (ast.Store, ast.Del)
+                ):
+                    names.add(child.id)
+                elif not isinstance(child, ast.Lambda):
+                    stack.append(child)
     return names
 
 
 def _eager_nodes(node: ast.AST):
     if isinstance(node, _SCOPES):
         return
-    yield node
-    for child in ast.iter_child_nodes(node):
-        yield from _eager_nodes(child)
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        yield current
+        children = [
+            child
+            for child in ast.iter_child_nodes(current)
+            if not isinstance(child, _SCOPES)
+        ]
+        if children:
+            stack.extend(reversed(children))
 
 
 _MAX_LOOP_ITEMS = 64
@@ -294,10 +313,12 @@ class _DefinitionIndex:
                 ):
                     self.shadowed.add(framework)
         for definition in definitions.values():
-            kind = getattr(definition, "type", "")
-            path = self._resolve_path(Path(definition.filename))
+            path = self._resolve_path(definition.filename)
             if path not in self.modules:
                 continue
+            self.all_by_name[definition.name].append(definition)
+            self.all_by_location[(path, definition.line)].append(definition)
+            kind = getattr(definition, "type", "")
             if kind == "parameter":
                 owner, _, name = definition.name.rpartition(".")
                 self.parameters[owner][name] = definition
@@ -309,14 +330,6 @@ class _DefinitionIndex:
                     self.by_location[(path, node.lineno)] = definition
                     self.by_name[definition.name].append(definition)
                     self.modules[path] = definition.name.rsplit(".", 1)[0]
-        # Always index definitions for location/name lookup. Gating on a
-        # django/flask import left settings-only trees and local
-        # ``register_converter`` shims unable to resolve classes/functions.
-        for definition in definitions.values():
-            path = self._resolve_path(Path(definition.filename))
-            if path in self.modules:
-                self.all_by_name[definition.name].append(definition)
-                self.all_by_location[(path, definition.line)].append(definition)
         # A dotted setting names the module's final binding, not a stale function.
         for module in parsed:
             path = self._resolve_path(module.path)
@@ -390,11 +403,11 @@ class _DefinitionIndex:
                 return scanner, name
         return None
 
-    def _resolve_path(self, path: Path) -> Path:
+    def _resolve_path(self, path: Path | str) -> Path:
         cached = self._resolved_paths.get(path)
         if cached is not None:
             return cached
-        resolved = path.resolve()
+        resolved = (path if isinstance(path, Path) else Path(path)).resolve()
         self._resolved_paths[path] = resolved
         return resolved
 

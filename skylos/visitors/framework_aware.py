@@ -343,7 +343,33 @@ def _is_web_http_module(module_name: str) -> bool:
     )
 
 
+_FW_LEAF_AST_TYPES = (
+    ast.Load,
+    ast.Store,
+    ast.Del,
+    ast.Constant,
+    ast.Name,
+    ast.alias,
+    ast.Pass,
+    ast.Break,
+    ast.Continue,
+    ast.Global,
+    ast.Nonlocal,
+    ast.operator,
+    ast.unaryop,
+    ast.cmpop,
+    ast.boolop,
+)
+
+
 class FrameworkAwareVisitor:
+    _visit_dispatch: dict[type, Any] = {}
+    _is_base_fw_visitor: bool = True
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        cls._visit_dispatch = {}
+        cls._is_base_fw_visitor = False
     def __init__(self, filename: str | Path | None = None) -> None:
         self.is_framework_file = False
         self.detected_frameworks = set()
@@ -398,18 +424,33 @@ class FrameworkAwareVisitor:
             self._check_framework_imports_in_file(filename)
 
     def visit(self, node: ast.AST) -> Any:
-        method = "visit_" + node.__class__.__name__
-        visitor = getattr(self, method, self.generic_visit)
-        return visitor(node)
+        node_cls = type(node)
+        dispatch = self._visit_dispatch
+        handler = dispatch.get(node_cls)
+        if handler is None:
+            if node_cls not in dispatch:
+                handler = getattr(type(self), "visit_" + node_cls.__name__, None)
+                dispatch[node_cls] = handler
+                if handler is not None:
+                    return handler(self, node)
+            return self.generic_visit(node)
+        return handler(self, node)
 
     def generic_visit(self, node: ast.AST) -> None:
-        for field, value in ast.iter_fields(node):
+        visit = self.visit
+        skip_leaves = self._is_base_fw_visitor
+        for field in node._fields:
+            value = getattr(node, field, None)
             if isinstance(value, list):
                 for item in value:
                     if isinstance(item, ast.AST):
-                        self.visit(item)
+                        if skip_leaves and isinstance(item, _FW_LEAF_AST_TYPES):
+                            continue
+                        visit(item)
             elif isinstance(value, ast.AST):
-                self.visit(value)
+                if skip_leaves and isinstance(value, _FW_LEAF_AST_TYPES):
+                    continue
+                visit(value)
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:

@@ -52,6 +52,7 @@ import os
 import posixpath
 import re
 import shlex
+import stat
 import string
 import warnings
 from pathlib import Path
@@ -67,6 +68,11 @@ MAX_CHAINS = 4                 # Skylos 5.7.0 path_provenance._MAX_CHAINS (path_
 REPO_TOKEN = "/__sccp_repo__"  # stands for the checkout root inside folded path strings
 BIG_TEXT = 4_000_000           # non-Python files above this size are searched by bytes, not tokenised
 _LARGE_TEXT_CACHE_BYTES = 4 * BIG_TEXT
+_MAX_PROJECT_PY_FILES = 4096
+_MAX_PROJECT_FILE_BYTES = 2_000_000
+_MAX_PROJECT_TOTAL_PY_BYTES = 64_000_000
+_MAX_NON_PY_FILES = 10_000
+_MAX_NON_PY_TOTAL_BYTES = 32_000_000
 
 
 class Config:
@@ -1086,6 +1092,7 @@ class Project:
         self._ref_cache = {}
         self._name_ref_index = None
         self._text_words = None
+        self._non_python_truncated = False
         self._large_text_cache = {}
         self._large_text_cached_bytes = 0
         self._gv_cache = {}
@@ -1097,20 +1104,42 @@ class Project:
         self._ext_stems = None
         self._shadowed_cache = {}
         self._word_non_py_cache = {}
+        self.over_budget = False
         self.engine = None
 
     # ---- files ----
     def py_files(self):
         if self._files is None:
             out = []
-            for dirpath, dirnames, filenames in os.walk(self.root, followlinks=False):
-                dirnames[:] = [name for name in dirnames if not name.startswith(".")]
-                base = Path(dirpath)
-                for filename in filenames:
-                    p = base / filename
-                    if p.match("*.py") and p.is_file():
-                        out.append(p)
-            self._files = [p.relative_to(self.root).as_posix() for p in sorted(out)]
+            total_bytes = 0
+            root_str = str(self.root)
+            for dirpath, dirnames, filenames in os.walk(root_str):
+                dirnames[:] = sorted(
+                    d for d in dirnames
+                    if not d.startswith(".")
+                    and not os.path.islink(os.path.join(dirpath, d))
+                )
+                for filename in sorted(filenames):
+                    if not filename.endswith(".py"):
+                        continue
+                    full_path = os.path.join(dirpath, filename)
+                    try:
+                        st = os.lstat(full_path)
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    if st.st_size > _MAX_PROJECT_FILE_BYTES:
+                        self.over_budget = True
+                        continue
+                    total_bytes += st.st_size
+                    if len(out) >= _MAX_PROJECT_PY_FILES or total_bytes > _MAX_PROJECT_TOTAL_PY_BYTES:
+                        self.over_budget = True
+                        self._files = out
+                        return self._files
+                    rel = Path(full_path).relative_to(self.root).as_posix()
+                    out.append(rel)
+            self._files = sorted(out)
         return self._files
 
     def rel(self, path):
@@ -1126,10 +1155,12 @@ class Project:
         if rel not in self._ast:
             tree = None
             try:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore")
-                    tree = ast.parse((self.root / rel).read_text(encoding="utf-8", errors="replace"))
-                _parents(tree)
+                source = self.text(rel)
+                if source is not None:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        tree = ast.parse(source)
+                    _parents(tree)
             except (SyntaxError, ValueError, OSError, RecursionError, MemoryError):
                 tree = None
             self._ast[rel] = tree
@@ -1137,8 +1168,12 @@ class Project:
 
     def text(self, rel):
         if rel not in self._text_cache:
+            target = self.root / rel
             try:
-                self._text_cache[rel] = (self.root / rel).read_text(encoding="utf-8", errors="replace")
+                if target.is_symlink() or target.stat().st_size > _MAX_PROJECT_FILE_BYTES:
+                    self._text_cache[rel] = ""
+                else:
+                    self._text_cache[rel] = target.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 self._text_cache[rel] = ""
         return self._text_cache[rel]
@@ -1187,7 +1222,11 @@ class Project:
     def _native_extension_stems(self):
         if self._ext_stems is None:
             stems = set()
-            for _, dirnames, filenames in os.walk(self.root, followlinks=False):
+            for dirpath, dirnames, filenames in os.walk(self.root, followlinks=False):
+                dirnames[:] = [
+                    d for d in dirnames
+                    if not os.path.islink(os.path.join(dirpath, d))
+                ]
                 for name in (*dirnames, *filenames):
                     suffix = os.path.normcase(os.path.splitext(name)[1])
                     if suffix in {".so", ".pyd"}:
@@ -1201,6 +1240,9 @@ class Project:
         cached = self._shadowed_cache.get(dotted)
         if cached is not None:
             return cached
+        if self.over_budget:
+            self._shadowed_cache[dotted] = True
+            return True
         parts = dotted.split(".")
         cands = {"/".join(parts[:i]) for i in range(1, len(parts) + 1)}
         found = False
@@ -1536,16 +1578,32 @@ class Project:
 
     def _load_non_python_words(self):
         words = []
+        scanned_files = total_bytes = 0
         for dirpath, dirnames, filenames in os.walk(self.root, followlinks=False):
-            dirnames[:] = [name for name in dirnames if not name.startswith(".")]
+            dirnames[:] = sorted(
+                name for name in dirnames
+                if not name.startswith(".")
+                and not os.path.islink(os.path.join(dirpath, name))
+            )
             base = Path(dirpath)
             for filename in sorted(filenames):
                 if filename.endswith(".py"):
                     continue
                 p = base / filename
-                if not p.is_file():
+                try:
+                    info = p.lstat()
+                except OSError:
                     continue
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                scanned_files += 1
+                total_bytes += info.st_size
+                if scanned_files > _MAX_NON_PY_FILES or total_bytes > _MAX_NON_PY_TOTAL_BYTES:
+                    self._non_python_truncated = True
+                    break
                 self._append_non_python_entry(p, words)
+            if self._non_python_truncated:
+                break
         return words
 
     @staticmethod
@@ -1568,6 +1626,8 @@ class Project:
             return cached
         if self._text_words is None:
             self._text_words = self._load_non_python_words()
+        if self._non_python_truncated:
+            return True
         pat = re.compile(rb"(?<![A-Za-z0-9_])" + re.escape(word.encode()) + rb"(?![A-Za-z0-9_])")
         found = False
         for p, ws in self._text_words:
@@ -2135,19 +2195,28 @@ class Interp:
         return v
 
     # ---------------- statements -----------------
+    def _record_collector_env(self, env):
+        if not self.collectors or env is None:
+            return
+        slot = self.collectors[-1]
+        slot[0] = dict(env) if slot[0] is None else join_env([slot[0], env])
+
+    def _merge_popped_collector(self, coll):
+        if self.collectors and coll[0] is not None:
+            self._record_collector_env(coll[0])
+
     def exec_block(self, stmts, env):
         for s in stmts:
             if env is None:
                 self.mark_skipped(s)
                 continue
-            if self.collectors:
-                self.collectors[-1].append(dict(env))
+            self._record_collector_env(env)
             try:
                 env = self.exec_stmt(s, env)
             except PathRaise:
                 env = None
-            if env is not None and self.collectors:
-                self.collectors[-1].append(dict(env))
+            if env is not None:
+                self._record_collector_env(env)
         return env
 
     def mark_skipped(self, node):
@@ -2213,14 +2282,12 @@ class Interp:
                 if item.optional_vars is not None:
                     bound = cv if (cv.k == "fh" and isinstance(s, ast.With)) else TOP
                     self.assign(item.optional_vars, bound, env, None)
-            coll = []
+            coll = [None]
             self.collectors.append(coll)
             out = self.exec_block(s.body, env)
             self.collectors.pop()
-            merged = join_env(coll)
-            if merged is not None and self.collectors:
-                self.collectors[-1].append(merged)
-            return join_env([out, merged])
+            self._merge_popped_collector(coll)
+            return join_env([out, coll[0]])
         if isinstance(s, ast.Import):
             for a in s.names:
                 if a.asname:
@@ -2321,14 +2388,12 @@ class Interp:
         return None
 
     def exec_try(self, s, env):
-        coll = []
+        coll = [None]
         self.collectors.append(coll)
         body_out = self.exec_block(s.body, env)
         self.collectors.pop()
-        merged = join_env(coll)
-        if merged is not None and self.collectors:
-            self.collectors[-1].append(merged)
-        entry = join_env([env, merged])
+        self._merge_popped_collector(coll)
+        entry = join_env([env, coll[0]])
         outs = []
         if s.orelse:
             outs.append(self.exec_block(s.orelse, body_out) if body_out is not None else None)
@@ -4091,5 +4156,8 @@ def refute(findings, repo, cfg=None, *, project=None):
     """
     log = []
     eng = Engine(Path(repo), cfg if cfg is not None else Config(), log, project=project)
+    eng.p.py_files()
+    if eng.p.over_budget:
+        return list(findings), log
     kept = eng.run({"danger": list(findings)})
     return kept, log

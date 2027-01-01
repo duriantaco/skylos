@@ -1575,23 +1575,40 @@ def _python_module_index(project_root: Path) -> dict[str, tuple[str, ...]] | Non
             return None
         if not stat.S_ISDIR(base_stat.st_mode):
             return None
-        for absolute in base.rglob("*"):
-            if not absolute.name.endswith((".py", ".pyi")):
-                continue
-            try:
-                file_stat = absolute.lstat()
-                relative_to_base = absolute.relative_to(base).with_suffix("")
-                relative_to_root = absolute.relative_to(project_root).as_posix()
-            except (OSError, ValueError):
-                return None
-            if not stat.S_ISREG(file_stat.st_mode):
-                return None
-            parts = list(relative_to_base.parts)
-            if parts and parts[-1] == "__init__":
-                parts.pop()
-            mapped_parts = [*package_name.split("."), *parts]
-            if mapped_parts:
-                modules[".".join(mapped_parts)].add(relative_to_root)
+        skip_dirs = {
+            ".git",
+            ".hg",
+            ".svn",
+            "node_modules",
+            ".venv",
+            "venv",
+            "__pycache__",
+        }
+        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+            dirnames[:] = [
+                d
+                for d in dirnames
+                if d not in skip_dirs and not (Path(dirpath) / d).is_symlink()
+            ]
+            current = Path(dirpath)
+            for fname in filenames:
+                if not fname.endswith((".py", ".pyi")):
+                    continue
+                absolute = current / fname
+                try:
+                    file_stat = absolute.lstat()
+                    relative_to_base = absolute.relative_to(base).with_suffix("")
+                    relative_to_root = absolute.relative_to(project_root).as_posix()
+                except (OSError, ValueError):
+                    return None
+                if not stat.S_ISREG(file_stat.st_mode):
+                    return None
+                parts = list(relative_to_base.parts)
+                if parts and parts[-1] == "__init__":
+                    parts.pop()
+                mapped_parts = [*package_name.split("."), *parts]
+                if mapped_parts:
+                    modules[".".join(mapped_parts)].add(relative_to_root)
     return {key: tuple(sorted(paths)) for key, paths in modules.items()}
 
 

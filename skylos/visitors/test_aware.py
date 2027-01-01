@@ -53,13 +53,11 @@ class TestAwareVisitor:
         return visitor(node)
 
     def generic_visit(self, node: ast.AST) -> None:
-        for _field, value in ast.iter_fields(node):
-            if isinstance(value, list):
-                for item in value:
-                    if isinstance(item, ast.AST):
-                        self.visit(item)
-            elif isinstance(value, ast.AST):
-                self.visit(value)
+        for field in ("body", "handlers", "orelse", "finalbody", "cases"):
+            children = getattr(node, field, None)
+            if isinstance(children, list):
+                for child in children:
+                    self.visit(child)
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:

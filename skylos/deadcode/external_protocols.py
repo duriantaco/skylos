@@ -16,7 +16,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from skylos.deadcode.python_ast import ParsedPythonFile
+from skylos.deadcode.python_ast import ParsedPythonFile, parsed_source
 
 
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -581,9 +581,11 @@ def find_external_protocol_callbacks(
         if first in {library, f"{library}.py", f"{library}.pyi"}:
             return []
         modules.append(module)
-    active = [
-        module
-        for module in modules
+    active = []
+    for module in modules:
+        source = parsed_source(module)
+        if source is not None and library not in source:
+            continue
         if any(
             isinstance(node, ast.Import)
             and any(alias.name.partition(".")[0] == library for alias in node.names)
@@ -591,8 +593,8 @@ def find_external_protocol_callbacks(
             and node.level == 0
             and (node.module or "").partition(".")[0] == library
             for node in ast.walk(module.tree)
-        )
-    ]
+        ):
+            active.append(module)
     if not active and inspect_exports is None:
         return []
     by_file = defaultdict(list)

@@ -118,14 +118,20 @@ class GateReason(str):
         return reason
 
 
-def run_cmd(cmd_list, error_msg="Git command failed"):
+_REAL_SUBPROCESS_RUN = subprocess.run
+
+
+def run_cmd(cmd_list, error_msg="Git command failed", timeout=30):
+    kwargs = {"check": True, "capture_output": True, "text": True, "encoding": "utf-8"}
+    if subprocess.run is _REAL_SUBPROCESS_RUN and timeout is not None:
+        kwargs["timeout"] = timeout
     try:
-        result = subprocess.run(cmd_list, check=True, capture_output=True, text=True, encoding="utf-8")
+        result = subprocess.run(cmd_list, **kwargs)
         return result.stdout.strip()
-    except subprocess.CalledProcessError as e:
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
         console.print(
             f"[bold red]Error:[/bold red] {escape(str(error_msg))}\n"
-            f"[dim]{escape(str(e.stderr or ''))}[/dim]"
+            f"[dim]{escape(str(getattr(e, 'stderr', '') or e))}[/dim]"
         )
         return None
 

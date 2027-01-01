@@ -191,8 +191,18 @@ def scan_typescript_file(
         return _empty_typescript_scan_result(config)
 
     try:
-        with open(file_path, "rb") as f:
-            source = ecmascript_parser_bytes(f.read())
+        from skylos.core.safe_cache_io import (
+            read_bytes_no_symlink,
+            source_file_max_bytes,
+        )
+
+        max_bytes = source_file_max_bytes()
+        raw_source = read_bytes_no_symlink(file_path, max_bytes=max_bytes)
+        if raw_source is None:
+            raise OSError(
+                f"TypeScript/JavaScript source is unreadable, unsafe, or exceeds {max_bytes} bytes"
+            )
+        source = ecmascript_parser_bytes(raw_source)
     except (OSError, UnicodeError) as error:
         if not _include_analysis_metadata:
             if isinstance(error, OSError):

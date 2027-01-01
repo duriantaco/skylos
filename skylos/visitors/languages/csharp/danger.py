@@ -81,7 +81,7 @@ _CONSTRUCTOR_RE = re.compile(
     r"(?::\s*(?:base|this)\s*\((?:[^;{}()]|\([^;{}()]*\))*\)\s*)?(?P<opener>\{|=>)"
 )
 _CLASS_RE = re.compile(
-    r"(?P<attrs>(?:\[[^\]]*\]\s*)*)"
+    r"(?m)(?:^|(?<=[;{}]))\s*(?P<attrs>(?:\[[^\]]*\]\s*)*)"
     r"(?P<mods>(?:(?:public|private|protected|internal|static|sealed|abstract|partial|file|unsafe|new|readonly)\s+)*)"
     r"\b(?P<kind>class|record(?:\s+class|\s+struct)?|struct|interface)\s+(?P<name>[A-Za-z_]\w*)"
 )

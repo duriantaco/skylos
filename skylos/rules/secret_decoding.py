@@ -172,31 +172,36 @@ def _candidates(text: str, *, include_record_escapes: bool = False):
     # Structured credentials need their sibling fields and separators together.
     # Token-sized escape views remain useful for ordinary provider signatures.
     # Whole-line views use exactly the same byte/count/depth/source-map limits.
-    if include_record_escapes and (
+    has_backslash = "\\" in text
+    has_html = "&" in text and ";" in text
+    has_percent = "%" in text
+    if include_record_escapes and (has_html or has_backslash) and (
         _RECORD_HINT.search(text) or ("{" in text and _ENCODED_QUOTE.search(text))
     ):
-        if _HTML_ENTITY.search(text):
+        if has_html and _HTML_ENTITY.search(text):
             yield _Candidate(text, 0, len(text), "html")
-        if _UNICODE_ESCAPE.search(text):
+        if has_backslash and _UNICODE_ESCAPE.search(text):
             yield _Candidate(text, 0, len(text), "unicode")
-    if include_record_escapes:
+    if include_record_escapes and has_backslash and '"' in text:
         yield from _json_string_candidates(text)
-    for match in _BASE64_BLOCK.finditer(text):
-        # A third pad character is not a boundary around a valid encoding.
-        if match.end() < len(text) and text[match.end()] == "=":
-            continue
-        value = match.group()
-        encoding = _base64_candidate(value)
-        if encoding is not None:
-            yield _Candidate(value, match.start(), match.end(), encoding)
-    for match in _ESCAPED_TOKEN.finditer(text):
-        value = match.group()
-        if _UNICODE_ESCAPE.search(value):
-            yield _Candidate(value, match.start(), match.end(), "unicode")
-        if _HTML_ENTITY.search(value):
-            yield _Candidate(value, match.start(), match.end(), "html")
-        if "%" in value and _PERCENT_ESCAPE.search(value):
-            yield _Candidate(value, match.start(), match.end(), "percent")
+    if len(text) >= 24:
+        for match in _BASE64_BLOCK.finditer(text):
+            # A third pad character is not a boundary around a valid encoding.
+            if match.end() < len(text) and text[match.end()] == "=":
+                continue
+            value = match.group()
+            encoding = _base64_candidate(value)
+            if encoding is not None:
+                yield _Candidate(value, match.start(), match.end(), encoding)
+    if has_backslash or has_html or has_percent:
+        for match in _ESCAPED_TOKEN.finditer(text):
+            value = match.group()
+            if has_backslash and "\\" in value and _UNICODE_ESCAPE.search(value):
+                yield _Candidate(value, match.start(), match.end(), "unicode")
+            if has_html and "&" in value and _HTML_ENTITY.search(value):
+                yield _Candidate(value, match.start(), match.end(), "html")
+            if has_percent and "%" in value and _PERCENT_ESCAPE.search(value):
+                yield _Candidate(value, match.start(), match.end(), "percent")
 
 
 def _unicode_character(match: re.Match[str]) -> str:
@@ -486,6 +491,41 @@ def _canonical_views(views: list[DecodedSecretView]) -> tuple[DecodedSecretView,
     return tuple(view for _, view in sorted(chosen, key=lambda entry: entry[0]))
 
 
+_NORMALIZED_PREFIX_CACHE: dict[
+    int, tuple[tuple[str, ...], tuple[str, ...], int, frozenset[str]]
+] = {}
+
+
+def _normalize_provider_prefixes(
+    provider_prefixes: tuple[str, ...],
+) -> tuple[tuple[str, ...], int, frozenset[str]]:
+    if type(provider_prefixes) is tuple:
+        cached = _NORMALIZED_PREFIX_CACHE.get(id(provider_prefixes))
+        if cached is not None and cached[0] is provider_prefixes:
+            return cached[1], cached[2], cached[3]
+    raw = tuple(dict.fromkeys(provider_prefixes))
+    if any(not isinstance(prefix, str) or not prefix for prefix in raw):
+        raise ValueError("provider prefixes must be nonempty strings")
+    if not raw:
+        normalized: tuple[str, ...] = ()
+        min_len = 0
+        stripped: frozenset[str] = frozenset()
+    else:
+        normalized = tuple(dict.fromkeys(prefix.casefold() for prefix in raw))
+        min_len = min(len(prefix) for prefix in normalized)
+        stripped = frozenset(prefix.strip() for prefix in normalized)
+    if type(provider_prefixes) is tuple:
+        if len(_NORMALIZED_PREFIX_CACHE) >= 32:
+            _NORMALIZED_PREFIX_CACHE.clear()
+        _NORMALIZED_PREFIX_CACHE[id(provider_prefixes)] = (
+            provider_prefixes,
+            normalized,
+            min_len,
+            stripped,
+        )
+    return normalized, min_len, stripped
+
+
 def decode_provider_views(
     text: str,
     *,
@@ -522,21 +562,27 @@ def decode_provider_views(
         or max_candidate_chars < 1
     ):
         raise ValueError("secret decoding requires valid bounded limits")
-    prefixes = tuple(dict.fromkeys(provider_prefixes))
-    if any(not isinstance(prefix, str) or not prefix for prefix in prefixes):
-        raise ValueError("provider prefixes must be nonempty strings")
+    prefixes, min_prefix_len, stripped_prefixes = _normalize_provider_prefixes(
+        provider_prefixes
+    )
     if not prefixes:
         return SecretDecodeResult((), True, (), 0, 0)
-    # Hints only route text to provider validators. Scheme/authority casing
-    # must not lose a candidate; exact credential syntax remains their job.
-    prefixes = tuple(dict.fromkeys(prefix.casefold() for prefix in prefixes))
-    min_next_chars = max(min(len(prefix) for prefix in prefixes), min_decoded_chars)
+    if (
+        len(text) < 24
+        and "\\" not in text
+        and "%" not in text
+        and not ("&" in text and ";" in text)
+    ):
+        return SecretDecodeResult((), True, (), 0, 0)
+    min_next_chars = max(min_prefix_len, min_decoded_chars)
 
     queue = deque([DecodedSecretView(text, 0, len(text), (), _source_map=_SourceMap())])
     seen = {((), (0, len(text)), text, True)}
     views = []
     diagnostics = []
     checked = decoded_bytes = 0
+    raw_inspected = 0
+    raw_inspection_limit = max(8_192, max_candidates * 64)
     exhausted = False
 
     def incomplete(reason: str) -> None:
@@ -548,6 +594,11 @@ def decode_provider_views(
         for candidate in _candidates(
             current.text, include_record_escapes=include_record_escapes
         ):
+            raw_inspected += 1
+            if raw_inspected > raw_inspection_limit:
+                incomplete("secret_decode_candidate_count_limit")
+                exhausted = True
+                break
             if len(candidate.text) > max_candidate_chars:
                 if candidate.encoding in {"base64", "base64url"} and not (
                     _has_printable_base64_prefix(candidate, max_candidate_chars)
@@ -619,8 +670,7 @@ def decode_provider_views(
             if len(current.encodings) + len(transformations) > max_depth:
                 if (
                     "json" in (*current.encodings, *transformations)
-                    and decoded.strip().casefold()
-                    in {prefix.strip() for prefix in prefixes}
+                    and decoded.strip().casefold() in stripped_prefixes
                     and not _may_have_another_layer(decoded)
                     and next(_json_string_candidates(decoded), None) is None
                 ):

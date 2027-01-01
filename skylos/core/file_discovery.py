@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import os
 import subprocess
-from fnmatch import fnmatchcase
+import sys
 from collections.abc import Iterable, Sequence
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 from skylos.core.fast_paths import ParentResolver, is_within, relative_parts
@@ -175,21 +176,45 @@ class _PathMatcher:
 
     Candidate expansion resolves paths, so doing it per file dominated
     discovery on large trees; the result depends only on the patterns and
-    the root.
+    the root. Simple directory names use an O(1) set lookup.
     """
 
-    __slots__ = ("root", "candidates")
+    __slots__ = ("root", "exact_names", "complex_candidates", "candidates")
 
     def __init__(self, root_path: Path, patterns: Sequence[str] | None) -> None:
         self.root = root_path
-        self.candidates = [
+        all_candidates = [
             candidate
             for pattern in patterns or ()
             for candidate in _exclude_candidates(pattern, root_path)
         ]
+        self.candidates = all_candidates
+        exact = []
+        complex_cands = []
+        for candidate in all_candidates:
+            if "*" not in candidate and "/" not in candidate:
+                exact.append(candidate)
+            else:
+                complex_cands.append(candidate)
+        self.exact_names = frozenset(exact)
+        self.complex_candidates = tuple(complex_cands)
 
     def __call__(self, file_path: Path) -> bool:
-        return _matches_candidates(file_path, self.root, self.candidates)
+        if not self.exact_names and not self.complex_candidates:
+            return False
+        try:
+            path_parts = relative_parts(file_path, self.root)
+        except ValueError:
+            return False
+        if self.exact_names and any(part in self.exact_names for part in path_parts):
+            return True
+        if not self.complex_candidates:
+            return False
+        rel_path_str = "/".join(path_parts) if path_parts else "."
+        for exclude_normalized in self.complex_candidates:
+            if _path_matches_exclude(rel_path_str, path_parts, exclude_normalized):
+                return True
+        return False
 
 
 def exclusion_matcher(
@@ -269,12 +294,16 @@ def _list_git_visible_files(path: str | Path) -> list[Path] | None:
         cmd.extend(["--", str(rel_target).replace("\\", "/")])
 
     try:
+        git_timeout = float(os.getenv("SKYLOS_GIT_TIMEOUT", "30"))
+    except ValueError:
+        git_timeout = 30.0
+    try:
         result = subprocess.run(
             cmd,
             capture_output=True,
             check=False,
             env=read_only_git_environment(),
-            timeout=10,
+            timeout=max(5.0, git_timeout),
         )
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
@@ -372,7 +401,7 @@ def discover_source_files(
 
     files: list[Path] = []
     try:
-        for dirpath, dirnames, filenames in os.walk(target):
+        for dirpath, dirnames, filenames in os.walk(target, onerror=lambda _err: None):
             base = Path(dirpath)
             pruned = []
             for dirname in list(dirnames):
@@ -386,17 +415,10 @@ def discover_source_files(
                     pass
 
             if include_folders:
-                keep = []
-                for dirname in list(dirnames):
+                for dirname in pruned:
                     dir_path = base / dirname
                     if include_matcher(dir_path):
-                        keep.append(dirname)
-                for dirname in keep:
-                    if dirname in pruned:
-                        try:
-                            dirnames.append(dirname)
-                        except Exception:
-                            pass
+                        dirnames.append(dirname)
 
             for filename in filenames:
                 file_path = base / filename
@@ -416,6 +438,8 @@ def discover_source_files(
     except (OSError, PermissionError, TypeError):
         for ext in ext_set:
             for file_path in target.glob(f"**/*{ext}"):
+                if not include_matcher(file_path) and exclude_matcher(file_path):
+                    continue
                 resolved = _resolve_contained_source_file(file_path, target)
                 if resolved is not None:
                     files.append(resolved)
@@ -449,18 +473,60 @@ def _collect_forced_included_files(
                 continue
             seen.add(resolved)
             if match.is_dir():
-                for file_path in match.rglob("*"):
-                    if file_path.suffix.lower() not in extensions:
-                        continue
-                    contained = _resolve_contained_source_file(file_path, target)
-                    if contained is None:
-                        continue
-                    files.append(contained)
+                for dirpath, dirnames, filenames in os.walk(match, followlinks=False):
+                    dirnames[:] = [
+                        d for d in dirnames if not (Path(dirpath) / d).is_symlink()
+                    ]
+                    base = Path(dirpath)
+                    for fname in filenames:
+                        file_path = base / fname
+                        if file_path.suffix.lower() not in extensions:
+                            continue
+                        contained = _resolve_contained_source_file(file_path, target)
+                        if contained is None:
+                            continue
+                        files.append(contained)
             elif match.is_file() and match.suffix.lower() in extensions:
                 contained = _resolve_contained_source_file(match, target)
                 if contained is not None:
                     files.append(contained)
     return files
+
+
+def _matches_include_parts(parts: tuple[str, ...], pattern: tuple[str, ...]) -> bool:
+    # Only a complete ** segment can consume more than one directory.
+    offsets = {0}
+    for segment in pattern:
+        if segment == "**":
+            offsets = set(range(min(offsets), len(parts) + 1))
+        else:
+            offsets = {
+                i + 1 for i in offsets if i < len(parts) and fnmatchcase(parts[i], segment)
+            }
+        if not offsets:
+            return False
+    return len(parts) in offsets
+
+
+def _iter_include_glob(target: Path, pattern: str):
+    segments = Path(pattern).parts
+    if "/" not in pattern:
+        segments = ("**", *segments)
+    directories_only = segments[-1] == "**" and sys.version_info < (3, 13)
+    skip = {".git", ".hg", ".svn"}.difference(segments)
+    if _matches_include_parts((), segments):
+        yield target
+    for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
+        base = Path(dirpath)
+        parent = base.relative_to(target).parts
+        dirnames[:] = [name for name in dirnames if name not in skip]
+        for name in dirnames:
+            if _matches_include_parts((*parent, name), segments):
+                yield base / name
+        if not directories_only:
+            for name in filenames:
+                if _matches_include_parts((*parent, name), segments):
+                    yield base / name
 
 
 def _iter_include_matches(target: Path, pattern: str):
@@ -485,10 +551,17 @@ def _iter_include_matches(target: Path, pattern: str):
         return
 
     if has_glob:
-        pattern_expr = normalized
-        if "/" not in pattern_expr:
-            pattern_expr = f"**/{pattern_expr}"
-        yield from target.glob(pattern_expr)
+        yield from _iter_include_glob(target, normalized)
         return
 
-    yield from target.rglob(normalized)
+    for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
+        kept_dirs = []
+        for d in dirnames:
+            if d == normalized:
+                yield Path(dirpath) / d
+            if d not in {".git", ".hg", ".svn"} or d == normalized:
+                kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        for fname in filenames:
+            if fname == normalized:
+                yield Path(dirpath) / fname

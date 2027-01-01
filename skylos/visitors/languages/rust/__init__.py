@@ -106,10 +106,20 @@ def scan_rust_file(
         config = {}
 
     try:
+        from skylos.core.safe_cache_io import (
+            read_bytes_no_symlink,
+            source_file_max_bytes,
+        )
+
         path = Path(file_path)
         if path.suffix.lower() != ".rs":
             raise ValueError("unsupported Rust path")
-        source = path.read_bytes()  # skylos: ignore[SKY-D215] reads analyzer-discovered .rs source file after suffix check
+        max_bytes = source_file_max_bytes()
+        source = read_bytes_no_symlink(path, max_bytes=max_bytes)
+        if source is None:
+            raise OSError(
+                f"Rust source is unreadable, unsafe, or exceeds {max_bytes} bytes"
+            )
     except Exception as error:
         result = _empty_result(config)
         if not _include_analysis_metadata:

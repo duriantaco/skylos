@@ -566,7 +566,7 @@ _AUTH_DEP_NAME_RE = re.compile(
 )
 _AUTH_ANNOTATION_RE = re.compile(
     r":\s*(?:Annotated\[[^\]]*\]|"
-    r"(?P<name>[A-Z]\w*))\s*(?:=[^,)]*)?\s*[,)]?\s*(?:#.*)?$"
+    r"(?P<name>[A-Z]\w*))(?:[ \t]*=[^,)\r\n#]*)?[ \t]*(?:[,)][ \t]*)?(?:#[^\r\n]*)?$"
 )
 _AUTH_ANNOTATION_NAME_RE = re.compile(
     r"^(?:Current\w*|\w*(?:Superuser|SuperUser|Admin|AuthUser|Authenticated|"

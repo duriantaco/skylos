@@ -7,10 +7,17 @@ target callable; known filesystem operations only inspect the scanned tree.
 from __future__ import annotations
 
 import ast
+import os
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from skylos.core.safe_cache_io import read_text_no_symlink
+from skylos.analysis.ast_cache import (
+    MODE_STRICT,
+    in_python_ast_cache_session,
+    load_python_module,
+    run_memo,
+)
 from skylos.deadcode.python_source_proofs import _scope_nodes
 
 
@@ -136,6 +143,7 @@ class ProjectSourceIndex:
         self.root = root.resolve()
         self.trees = {}
         self.modules = {}
+        self.path_to_module = {}
         self.definitions = {}
         self.imports = {}
         self.mutations = set()
@@ -158,15 +166,36 @@ class ProjectSourceIndex:
         self.context_keys = set()
         self.browser_calls = []
         self.rendered_html = []
+        self._generator_cache: dict[int, bool] = {}
+        self._scope_calls_cache: dict[int, tuple[ast.Call, ...]] = {}
+        safe_dirs: dict[Path, bool] = {self.root: True}
+
+        def _dir_is_safe(directory: Path) -> bool:
+            cached = safe_dirs.get(directory)
+            if cached is not None:
+                return cached
+            if directory == self.root:
+                safe_dirs[directory] = True
+                return True
+            parent = directory.parent
+            if parent == directory:
+                safe_dirs[directory] = not directory.is_symlink()
+                return safe_dirs[directory]
+            safe = not directory.is_symlink() and _dir_is_safe(parent)
+            safe_dirs[directory] = safe
+            return safe
+
         for raw in sorted(source_files, key=str):
             path = Path(raw)
             if not path.is_absolute():
                 path = self.root / path
-            if any(
-                candidate.is_symlink()
-                for candidate in [path, *path.parents]
-                if candidate != self.root
-            ):
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or st.st_size > 512_000:
+                continue
+            if not _dir_is_safe(path.parent):
                 continue
             path = path.resolve()
             if path.suffix not in {".py", ".pyw"}:
@@ -175,12 +204,8 @@ class ProjectSourceIndex:
                 relative = path.relative_to(self.root)
             except ValueError:
                 continue
-            source = read_text_no_symlink(path, max_bytes=512_000, encoding="utf-8")
-            if source is None:
-                continue
-            try:
-                tree = ast.parse(source)
-            except (ValueError, SyntaxError, RecursionError):
+            _source, tree = load_python_module(path, MODE_STRICT)
+            if tree is None:
                 continue
             parts = list(relative.with_suffix("").parts)
             if parts[-1] == "__init__":
@@ -188,6 +213,7 @@ class ProjectSourceIndex:
             name = ".".join(parts)
             self.trees[path] = tree
             self.modules[name] = path
+            self.path_to_module[path] = name
             self.definitions[path] = {}
             self.imports[path] = {}
             self.assignments[path] = {}
@@ -278,10 +304,7 @@ class ProjectSourceIndex:
         return result
 
     def module_name(self, path):
-        for name, candidate in self.modules.items():
-            if candidate == path:
-                return name
-        return ""
+        return self.path_to_module.get(path, "")
 
     def symbol(self, value):
         if not isinstance(value, Symbol):
@@ -482,6 +505,24 @@ class ProjectSourceIndex:
         block(self, self.trees[path].body, path, env)
         self.executed_contexts.append((self.trees[path], path, dict(env)))
 
+    def is_generator(self, func_node: ast.AST) -> bool:
+        node_id = id(func_node)
+        cached = self._generator_cache.get(node_id)
+        if cached is not None:
+            return cached
+        result = any(_scope_nodes(func_node, only=(ast.Yield, ast.YieldFrom)))
+        self._generator_cache[node_id] = result
+        return result
+
+    def _scope_calls(self, scope: ast.AST) -> tuple[ast.Call, ...]:
+        scope_id = id(scope)
+        cached = self._scope_calls_cache.get(scope_id)
+        if cached is not None:
+            return cached
+        calls = tuple(_scope_nodes(scope, only=ast.Call))
+        self._scope_calls_cache[scope_id] = calls
+        return calls
+
     def contexts(self):
         """Potentially executed source owners reached from module statements."""
 
@@ -497,7 +538,7 @@ class ProjectSourceIndex:
             for path, tree in self.trees.items():
                 self.owner_steps = 0
                 env = {}
-                for node in _scope_nodes(tree, only=ast.Call):
+                for node in self._scope_calls(tree):
                     if (path, id(node)) in self.completed_call_sites:
                         continue
                     self.budget = 0
@@ -512,7 +553,7 @@ class ProjectSourceIndex:
                 expanded.add(key)
                 self.owner_steps = 0
                 previous = len(self.executed_contexts)
-                for node in _scope_nodes(scope, only=ast.Call):
+                for node in self._scope_calls(scope):
                     self.budget = 0
                     callee = self.evaluate(node.func, path, bindings)
                     if (
@@ -522,6 +563,7 @@ class ProjectSourceIndex:
                         self.evaluate(node, path, bindings)
                 pending.extend(self.executed_contexts[previous:])
             self.context_cache = list(self.executed_contexts)
+            self._base_rendered_html_len = len(self.rendered_html)
         return iter(self.context_cache)
 
     def resolve_function(self, node, module_path, bindings=None):
@@ -708,3 +750,33 @@ class ProjectSourceIndex:
         if value is None:
             return None
         return found
+
+
+_PROJECT_SOURCE_INDEX_CLASS = ProjectSourceIndex
+
+
+def shared_project_source_index(root: Path, source_files) -> ProjectSourceIndex:
+    """Reuse one run-scoped ProjectSourceIndex across browser/asset passes."""
+    if not in_python_ast_cache_session() or (
+        ProjectSourceIndex is not _PROJECT_SOURCE_INDEX_CLASS
+    ):
+        return ProjectSourceIndex(root, source_files)
+
+    resolved_root = Path(root).resolve()
+    py_paths: list[str] = []
+    for raw in source_files:
+        path = Path(raw)
+        if path.suffix.lower() not in {".py", ".pyw"}:
+            continue
+        if not path.is_absolute():
+            path = resolved_root / path
+        py_paths.append(str(path))
+    py_paths.sort()
+    memo_key = ("shared_project_source_index", str(resolved_root), tuple(py_paths))
+
+    def _build() -> ProjectSourceIndex:
+        idx = ProjectSourceIndex(resolved_root, py_paths)
+        list(idx.contexts())
+        return idx
+
+    return run_memo(memo_key, _build)
