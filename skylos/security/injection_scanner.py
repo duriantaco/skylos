@@ -1354,31 +1354,49 @@ def _only_emoji_joiners(lines: list[str], line_no: int) -> bool:
 def scan_directory(
     root: str | Path, exclude_dirs: set[str] | None = None
 ) -> list[dict]:
+    import os
+
     root = Path(root)
     all_excludes = _DEFAULT_EXCLUDE_DIRS | (exclude_dirs or set())
     findings: list[dict] = []
 
     files_scanned = 0
-    for filepath in root.rglob("*"):
+    agent_hidden_roots = {".cursor", ".github", ".continue", ".claude", ".agents", ".windsurf", ".clinerules"}
+    for dirpath, dirnames, filenames in os.walk(root):
         if files_scanned >= MAX_SCAN_FILES or len(findings) >= MAX_SCAN_FINDINGS:
             break
-        if not filepath.is_file():
-            continue
+        base = Path(dirpath)
+        kept = []
+        for dirname in sorted(dirnames):
+            if dirname in all_excludes:
+                continue
+            if os.path.islink(os.path.join(dirpath, dirname)):
+                continue
+            if dirname.startswith(".") and dirname not in agent_hidden_roots:
+                continue
+            kept.append(dirname)
+        dirnames[:] = kept
 
-        rel = filepath.relative_to(root)
-        if not is_scannable_path(filepath, rel):
-            continue
-        parts = rel.parts
-        if any(p in all_excludes for p in parts[:-1]):
-            continue
-        if any(p.startswith(".") for p in parts[:-1]) and not is_agent_instruction_path(
-            rel
-        ):
-            continue
+        for filename in sorted(filenames):
+            if files_scanned >= MAX_SCAN_FILES or len(findings) >= MAX_SCAN_FINDINGS:
+                break
+            filepath = base / filename
+            if filepath.is_symlink():
+                continue
+            rel = filepath.relative_to(root)
+            if not is_scannable_path(filepath, rel):
+                continue
+            parts = rel.parts
+            if any(p in all_excludes for p in parts[:-1]):
+                continue
+            if any(p.startswith(".") for p in parts[:-1]) and not is_agent_instruction_path(
+                rel
+            ):
+                continue
 
-        files_scanned += 1
-        remaining = MAX_SCAN_FINDINGS - len(findings)
-        findings.extend(scan_file(filepath, scan_path=rel)[:remaining])
+            files_scanned += 1
+            remaining = MAX_SCAN_FINDINGS - len(findings)
+            findings.extend(scan_file(filepath, scan_path=rel)[:remaining])
 
     return findings
 
@@ -1535,10 +1553,25 @@ def _config_segments(
     return segments
 
 
+def _line_starts(source: str) -> list[int]:
+    starts = [0]
+    pos = 0
+    while True:
+        idx = source.find("\n", pos)
+        if idx == -1:
+            break
+        starts.append(idx + 1)
+        pos = idx + 1
+    return starts
+
+
 def _extract_segments(
     source: str, ext: str, filepath: Path, *, keep_comments: bool = False
 ) -> list[tuple[str, int, str]]:
+    from bisect import bisect_right
+
     segments: list[tuple[str, int, str]] = []
+    starts = _line_starts(source) if ext in (".py", ".md", ".rst", ".txt") else None
 
     if ext == ".py":
         for line_no, line in enumerate(source.splitlines(), 1):
@@ -1549,11 +1582,11 @@ def _extract_segments(
         for match in re.finditer(r'"""(.*?)"""|\'\'\'(.*?)\'\'\'', source, re.S):
             text = match.group(1) or match.group(2) or ""
             if len(text) >= 15:
-                line_no = source[: match.start()].count("\n") + 1
+                line_no = bisect_right(starts, match.start())
                 segments.append((text, line_no, "string"))
 
         for match in re.finditer(r'"([^"\\"\n]{15,})"', source):
-            line_no = source[: match.start()].count("\n") + 1
+            line_no = bisect_right(starts, match.start())
             segments.append((match.group(1), line_no, "string"))
 
     elif ext in (".md", ".rst", ".txt"):
@@ -1561,15 +1594,15 @@ def _extract_segments(
 
         for match in _FRONT_MATTER_RE.finditer(source):
             start_line = 1
-            end_line = source[: match.end()].count("\n") + 1
+            end_line = bisect_right(starts, match.end())
             fenced_lines.update(range(start_line, end_line + 1))
 
         html_comment_lines: set[int] = set()
         for match in _HTML_COMMENT_RE.finditer(source):
             text = match.group(1).strip()
             if text:
-                start_line = source[: match.start()].count("\n") + 1
-                end_line = source[: match.end()].count("\n") + 1
+                start_line = bisect_right(starts, match.start())
+                end_line = bisect_right(starts, match.end())
                 if start_line not in fenced_lines:
                     html_comment_lines.update(range(start_line, end_line + 1))
                     segments.append((text, start_line, "html_comment"))

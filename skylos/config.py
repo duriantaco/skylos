@@ -1583,9 +1583,16 @@ _SKYLOS_IGNORE_RE = re.compile(
 _SKYLOS_RULE_ID_RE = re.compile(r"\bSKY-[A-Z][A-Z0-9-]*\b", re.IGNORECASE)
 
 
+_NOQA_CODE_RE = re.compile(r"\b[A-Z]+\d+\b", re.IGNORECASE)
+
+
 def get_noqa_codes_by_line(source) -> dict[int, set[str]]:
+    if "#" not in source or "noqa" not in source.lower():
+        return {}
     codes_by_line: dict[int, set[str]] = {}
     for i, line in enumerate(source.splitlines(), start=1):
+        if "#" not in line or "noqa" not in line.lower():
+            continue
         match = _NOQA_RE.search(line)
         if not match:
             continue
@@ -1593,18 +1600,19 @@ def get_noqa_codes_by_line(source) -> dict[int, set[str]]:
         if raw_codes is None:
             codes_by_line[i] = set()
             continue
-        codes = {
-            code.upper()
-            for code in re.findall(r"\b[A-Z]+\d+\b", raw_codes, re.IGNORECASE)
-        }
+        codes = {code.upper() for code in _NOQA_CODE_RE.findall(raw_codes)}
         if codes:
             codes_by_line[i] = codes
     return codes_by_line
 
 
 def get_skylos_ignore_rules_by_line(source) -> dict[int, set[str]]:
+    if "#" not in source or "skylos" not in source.lower():
+        return {}
     rules_by_line: dict[int, set[str]] = {}
     for i, line in enumerate(source.splitlines(), start=1):
+        if "#" not in line or "skylos" not in line.lower():
+            continue
         match = _SKYLOS_IGNORE_RE.search(line)
         if not match or match.group(1) is None:
             continue
@@ -1648,12 +1656,35 @@ def _noqa_names_skylos(line: str) -> bool:
 def _collect_ignore_lines(
     source, *, include_code_specific_noqa: bool
 ) -> InlineIgnoreLines:
+    source_lower = source.lower()
+    has_skylos = "skylos" in source_lower
+    has_noqa = "noqa" in source_lower
+    if not has_skylos and not has_noqa:
+        return InlineIgnoreLines()
+    has_pragma = has_skylos and "pragma: no skylos" in source_lower
+
     ignore_lines = set()
     bare_noqa_lines = set()
     in_ignore_block = False
 
     for i, line in enumerate(source.splitlines(), start=1):
+        if in_ignore_block:
+            if has_skylos and "#" in line:
+                line_lower = line.lower()
+                if (
+                    "# skylos: ignore-end" in line_lower
+                    or "# skylos:ignore-end" in line_lower
+                ):
+                    in_ignore_block = False
+            ignore_lines.add(i)
+            continue
+
+        if "#" not in line and not has_pragma:
+            continue
+
         line_lower = line.lower()
+        if "skylos" not in line_lower and "noqa" not in line_lower:
+            continue
 
         if (
             "# skylos: ignore-start" in line_lower
@@ -1662,13 +1693,11 @@ def _collect_ignore_lines(
             in_ignore_block = True
             ignore_lines.add(i)
             continue
-        elif (
-            "# skylos: ignore-end" in line_lower or "# skylos:ignore-end" in line_lower
+        if (
+            "# skylos: ignore-end" in line_lower
+            or "# skylos:ignore-end" in line_lower
         ):
             in_ignore_block = False
-            ignore_lines.add(i)
-            continue
-        elif in_ignore_block:
             ignore_lines.add(i)
             continue
 

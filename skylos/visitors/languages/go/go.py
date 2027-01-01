@@ -214,7 +214,11 @@ def _tree_sitter_quality(file_path):
     if Parser is None or GO_LANG is None:
         return []
     try:
-        source = file_path.read_bytes()
+        from skylos.core.safe_cache_io import read_bytes_no_symlink, source_file_max_bytes
+
+        source = read_bytes_no_symlink(file_path, max_bytes=source_file_max_bytes())
+        if source is None:
+            return []
         parser = Parser(GO_LANG)
         tree = parser.parse(source)
         return scan_go_quality(tree.root_node, source, str(file_path))

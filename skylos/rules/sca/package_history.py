@@ -314,8 +314,30 @@ def evaluate_package_history(
         return result if isinstance(result, dict) else {"status": "unknown"}
 
     if records:
-        with ThreadPoolExecutor(max_workers=HISTORY_WORKERS) as pool:
-            results = list(pool.map(check, records))
+        from concurrent.futures import as_completed
+        import time
+
+        deadline = time.monotonic() + 30.0
+        results = [{"status": "unknown"} for _ in records]
+        pool = ThreadPoolExecutor(max_workers=HISTORY_WORKERS)
+        try:
+            future_to_idx = {
+                pool.submit(check, record): idx for idx, record in enumerate(records)
+            }
+            for future in as_completed(
+                future_to_idx, timeout=max(0.1, deadline - time.monotonic())
+            ):
+                idx = future_to_idx[future]
+                try:
+                    results[idx] = future.result(timeout=0)
+                except Exception:
+                    results[idx] = {"status": "unknown"}
+                if time.monotonic() >= deadline:
+                    break
+        except TimeoutError:
+            logger.debug("package history lookups hit overall deadline")
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
     else:
         results = []
     findings: list[dict] = []

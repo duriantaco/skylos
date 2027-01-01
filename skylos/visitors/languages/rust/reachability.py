@@ -126,7 +126,15 @@ def analyze_rust_reachability(
                 continue
             file = str(resolved)
             if file not in digests:
-                digests[file] = sha256(path.read_bytes()).hexdigest()
+                from skylos.core.safe_cache_io import (
+                    read_bytes_no_symlink,
+                    source_file_max_bytes,
+                )
+
+                raw = read_bytes_no_symlink(path, max_bytes=source_file_max_bytes())
+                if raw is None:
+                    continue
+                digests[file] = sha256(raw).hexdigest()
         except (OSError, RuntimeError, ValueError):
             continue
         if facts.get("sha256") != digests[file] or facts.get("name") != definition.name:

@@ -142,27 +142,44 @@ class Resolver:
             return same_package[0]
         return None
 
-    def _direct(self, target: str, depth: int) -> str | None:
+    def _direct(self, target: str, depth: int, visited: frozenset[str] = frozenset()) -> str | None:
         if target in self.nodes:
             return target
-        if depth >= ALIAS_HOPS:
+        if depth >= ALIAS_HOPS or target in visited:
             return None
+        memo = getattr(self, "_direct_memo", None)
+        if memo is None:
+            memo = {}
+            self._direct_memo = memo
+        if not visited and depth == 0 and target in memo:
+            return memo[target]
+        next_visited = visited | {target}
         canonical = self.aliases.get(target)
         if canonical and canonical != target:
-            return self._direct(canonical, depth + 1)
+            found = self._direct(canonical, depth + 1, next_visited)
+            if found:
+                if not visited and depth == 0:
+                    memo[target] = found
+                return found
         parts = target.split(".")
         for size in range(len(parts) - 1, 0, -1):
             prefix = ".".join(parts[:size])
             rest = ".".join(parts[size:])
             canonical = self.aliases.get(prefix)
             if canonical and canonical != prefix:
-                found = self._direct(f"{canonical}.{rest}", depth + 1)
+                found = self._direct(f"{canonical}.{rest}", depth + 1, next_visited)
                 if found:
+                    if not visited and depth == 0:
+                        memo[target] = found
                     return found
             for module in self.stars.get(prefix, ()):
-                found = self._direct(f"{module}.{rest}", depth + 1)
+                found = self._direct(f"{module}.{rest}", depth + 1, next_visited)
                 if found:
+                    if not visited and depth == 0:
+                        memo[target] = found
                     return found
+        if not visited and depth == 0:
+            memo[target] = None
         return None
 
     def _defines_attribute(self, cls: str, member: str) -> bool:

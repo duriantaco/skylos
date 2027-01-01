@@ -106,7 +106,10 @@ class ProjectTraceIndex:
         self.documents = {}
         self.modules = {}
         self.limitations = []
-        self.callers = {}
+        self._all_callers = None
+        self._callers_by_target = {}
+        self._units_sorted = []
+        self._import_target_units = {}
         self.function_names = set()
         self.resolvers = {}
         self._shared_receiver_modules = {}
@@ -118,12 +121,82 @@ class ProjectTraceIndex:
         self.withheld_lines = None
         self.selected_paths = []
         self._load(files, priority_files)
-        for unit in self.units.values():
+        self._units_sorted = [self.units[path] for path in sorted(self.units)]
+        for unit in self._units_sorted:
             for function in unit.functions.values():
                 name = getattr(function.node, "name", None)
                 if name:
                     self.function_names.add(name)
-        self._index_calls()
+            for qualified, aliases in unit.import_aliases.items():
+                self._import_target_units.setdefault(qualified, []).append(
+                    (unit, aliases)
+                )
+
+    @property
+    def callers(self):
+        if self._all_callers is None:
+            self._all_callers = {}
+            self._index_calls()
+        return self._all_callers
+
+    def callers_for(self, target_scope):
+        if self._all_callers is not None:
+            return self._all_callers.get(id(target_scope.node), [])
+        target_id = id(target_scope.node)
+        cached = self._callers_by_target.get(target_id)
+        if cached is not None:
+            return cached
+        target_node = target_scope.node
+        target_name = getattr(target_node, "name", None)
+        if not target_name or getattr(target_node, "decorator_list", None):
+            self._callers_by_target[target_id] = []
+            return []
+        target_unit = target_scope.unit
+        is_method = (
+            target_scope.parent is not None
+            and isinstance(target_scope.parent.node, ast.ClassDef)
+        )
+        found = []
+        seen_calls = set()
+        for scope, call in target_unit.name_calls.get(target_name, ()):
+            resolved, bound = self.resolve_call(target_unit, scope, call)
+            if resolved is target_scope and id(call) not in seen_calls:
+                seen_calls.add(id(call))
+                found.append((target_unit, scope, call, bound))
+        if (
+            not is_method
+            and target_unit.module_name
+            and len(self.modules.get(target_unit.module_name, ())) == 1
+            and not target_unit.module.dynamic
+        ):
+            qualified = f"{target_unit.module_name}.{target_name}"
+            for unit, aliases in self._import_target_units.get(qualified, ()):
+                for alias in aliases:
+                    for scope, call in unit.name_calls.get(alias, ()):
+                        if id(call) in seen_calls:
+                            continue
+                        resolved, bound = self.resolve_call(unit, scope, call)
+                        if resolved is target_scope:
+                            seen_calls.add(id(call))
+                            found.append((unit, scope, call, bound))
+        for unit in self._units_sorted:
+            attr_entries = unit.attr_calls.get(target_name)
+            if not attr_entries:
+                continue
+            for scope, call in attr_entries:
+                if id(call) in seen_calls:
+                    continue
+                if is_method:
+                    resolved, bound = self.resolve_call(unit, scope, call)
+                else:
+                    resolved = self.resolve_function(unit, scope, call.func)
+                    bound = False
+                if resolved is target_scope:
+                    seen_calls.add(id(call))
+                    found.append((unit, scope, call, bound))
+        found.sort(key=lambda item: (item[0].path, item[2].lineno, item[2].col_offset))
+        self._callers_by_target[target_id] = found
+        return found
 
     def relative_path(self, path):
         candidate = Path(path)
@@ -243,14 +316,15 @@ class ProjectTraceIndex:
                     + path
                 )
                 continue
-            size = len(text.encode("utf-8"))
+            encoded = text.encode("utf-8")
+            size = len(encoded)
             if total_bytes + size > self.limits.max_total_bytes:
                 self.limitations.append(
                     "Project byte budget reached; remaining files/callers are unknown."
                 )
                 break
             total_bytes += size
-            digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            digest = hashlib.sha256(encoded).hexdigest()
             self.documents[path] = SourceDocument(path, digest)
             if not path.endswith(".py"):
                 continue
@@ -275,7 +349,7 @@ class ProjectTraceIndex:
                 parts.pop(0)
             if parts and parts[-1] == "__init__":
                 parts.pop()
-            unit = SourceUnit(path, text, tree, ".".join(parts))
+            unit = SourceUnit(path, text, tree, ".".join(parts), digest=digest)
             self.units[path] = unit
             self.modules.setdefault(unit.module_name, []).append(unit)
 
@@ -308,17 +382,16 @@ class ProjectTraceIndex:
         return None
 
     def _index_calls(self):
-        for path in sorted(self.units):
-            unit = self.units[path]
+        for unit in self._units_sorted:
             for node in ast.walk(unit.tree):
                 if isinstance(node, ast.Call):
                     scope = unit.scope_for(node)
                     target, bound = self.resolve_call(unit, scope, node)
                     if target:
-                        self.callers.setdefault(id(target.node), []).append(
+                        self._all_callers.setdefault(id(target.node), []).append(
                             (unit, scope, node, bound)
                         )
-        for values in self.callers.values():
+        for values in self._all_callers.values():
             values.sort(
                 key=lambda item: (item[0].path, item[2].lineno, item[2].col_offset)
             )

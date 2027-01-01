@@ -305,14 +305,18 @@ def _diff_root(cwd: str | os.PathLike[str] | None) -> Path:
 
 
 def _merge_base(base_ref: str, cwd) -> str | None:
-    result = subprocess.run(
-        read_only_git_command(["merge-base", base_ref, "HEAD"]),
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        env=read_only_git_environment(),
-    )
+    try:
+        result = subprocess.run(
+            read_only_git_command(["merge-base", base_ref, "HEAD"]),
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=read_only_git_environment(),
+            timeout=30,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
     if result.returncode != 0:
         return None
     sha = result.stdout.strip()
@@ -329,8 +333,9 @@ def get_untracked_files(cwd=None) -> list[str]:
             cwd=cwd,
             capture_output=True,
             env=read_only_git_environment(),
+            timeout=30,
         )
-    except FileNotFoundError:
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         return []
     if result.returncode != 0:
         return []
@@ -384,6 +389,7 @@ def get_changed_line_ranges(
             cwd=cwd,
             capture_output=True,
             env=read_only_git_environment(),
+            timeout=60,
             # Only file names and hunk headers are read: a changed file in
             # another encoding (or a binary git treats as text) must not
             # stop the scan. Decode explicitly below: universal-newline
@@ -399,6 +405,10 @@ def get_changed_line_ranges(
     except FileNotFoundError as exc:
         if raise_on_error:
             raise ValueError("Cannot compare changes: git is not installed") from exc
+        return []
+    except subprocess.TimeoutExpired as exc:
+        if raise_on_error:
+            raise ValueError("Cannot compare changes: Git diff timed out") from exc
         return []
 
     diff_output = result.stdout
@@ -495,6 +505,7 @@ def _get_per_file_diffs(
             cwd=cwd,
             capture_output=True,
             env=read_only_git_environment(),
+            timeout=60,
             # Read bytes and decode explicitly, like get_changed_line_ranges:
             # universal-newline conversion could turn bare CR inside source
             # into fake headers.
@@ -509,6 +520,10 @@ def _get_per_file_diffs(
     except FileNotFoundError as exc:
         if raise_on_error:
             raise ValueError("Cannot compare changes: git is not installed") from exc
+        return {}
+    except subprocess.TimeoutExpired as exc:
+        if raise_on_error:
+            raise ValueError("Cannot compare changes: Git diff timed out") from exc
         return {}
 
     file_diffs: dict[str, str] = {}
@@ -1385,23 +1400,37 @@ def _review_comment_path(
     return _to_relative_path(filepath)
 
 
+_GIT_TOPLEVEL_BY_CWD: dict[str, str | None] = {}
+
+
 def _to_relative_path(filepath: str) -> str:
     try:
-        result = subprocess.run(
-            read_only_git_command(["rev-parse", "--show-toplevel"]),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            env=read_only_git_environment(),
-        )
-        if result.returncode == 0:
-            root = result.stdout.strip()
-            if root:
-                relative = _project_relative_file(filepath, root)
-                if relative is not None:
-                    return relative
-    except OSError as exc:
-        logger.debug("Failed to resolve git root for review path: %s", exc)
+        cwd = os.getcwd()
+    except OSError:
+        cwd = ""
+    if cwd not in _GIT_TOPLEVEL_BY_CWD:
+        root = None
+        try:
+            result = subprocess.run(
+                read_only_git_command(["rev-parse", "--show-toplevel"]),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=read_only_git_environment(),
+                timeout=10,
+            )
+            if result.returncode == 0:
+                root = result.stdout.strip() or None
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.debug("Failed to resolve git root for review path: %s", exc)
+        if len(_GIT_TOPLEVEL_BY_CWD) >= 64:
+            _GIT_TOPLEVEL_BY_CWD.clear()
+        _GIT_TOPLEVEL_BY_CWD[cwd] = root
+    root = _GIT_TOPLEVEL_BY_CWD.get(cwd)
+    if root:
+        relative = _project_relative_file(filepath, root)
+        if relative is not None:
+            return relative
     return filepath
 
 
@@ -2293,7 +2322,7 @@ def _detect_pr_number() -> int | None:
 
 def _gh_available() -> bool:
     try:
-        subprocess.run(["gh", "--version"], capture_output=True, check=True)
+        subprocess.run(["gh", "--version"], capture_output=True, check=True, timeout=10)
         return True
-    except (FileNotFoundError, subprocess.CalledProcessError):
+    except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
         return False

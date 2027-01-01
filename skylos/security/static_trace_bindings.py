@@ -43,16 +43,23 @@ def dotted(node):
 
 
 class SourceUnit:
-    def __init__(self, path, text, tree, module_name):
+    def __init__(self, path, text, tree, module_name, *, digest=None):
         self.path = path
         self.tree = tree
-        self.digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        self.digest = (
+            digest
+            if digest is not None
+            else hashlib.sha256(text.encode("utf-8")).hexdigest()
+        )
         self.module_name = module_name
         self.parents = {}
         self.owners = {}
         self.scopes = []
         self.functions = {}
         self.calls_by_line = {}
+        self.attr_calls = {}
+        self.name_calls = {}
+        self.import_aliases = {}
         self.mutated_roots = set()
         self.module = Scope(self, tree, module_name)
         self.scopes.append(self.module)
@@ -63,6 +70,20 @@ class SourceUnit:
         while stack:
             node, owner, conditional = stack.pop()
             self.owners[id(node)] = owner
+            if isinstance(
+                node,
+                (
+                    ast.Name,
+                    ast.Constant,
+                    ast.Load,
+                    ast.Store,
+                    ast.Del,
+                    ast.Pass,
+                    ast.Break,
+                    ast.Continue,
+                ),
+            ):
+                continue
             child_owner = owner
             if isinstance(
                 node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
@@ -96,19 +117,25 @@ class SourceUnit:
                 self._record_binding(node, owner, conditional)
             if isinstance(node, ast.Call):
                 self.calls_by_line.setdefault(node.lineno, []).append(node)
+                func = node.func
+                if isinstance(func, ast.Attribute):
+                    self.attr_calls.setdefault(func.attr, []).append((owner, node))
+                elif isinstance(func, ast.Name):
+                    self.name_calls.setdefault(func.id, []).append((owner, node))
             children = list(ast.iter_child_nodes(node))
             children.reverse()
+            is_def_scope = isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+            )
+            body_ids = {id(stmt) for stmt in node.body} if is_def_scope else None
+            branch = conditional or isinstance(
+                node, (ast.If, ast.Try, ast.For, ast.While, ast.Match)
+            )
             for child in children:
                 self.parents[id(child)] = node
-                branch = conditional or isinstance(
-                    node, (ast.If, ast.Try, ast.For, ast.While, ast.Match)
-                )
-                if isinstance(
-                    node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
-                ):
-                    if child not in node.body:
-                        stack.append((child, owner, False))
-                        continue
+                if body_ids is not None and id(child) not in body_ids:
+                    stack.append((child, owner, False))
+                    continue
                 stack.append((child, child_owner, branch))
 
     def _record_binding(self, node, scope, conditional):
@@ -132,6 +159,7 @@ class SourceUnit:
                     else:
                         value = alias.name
                     scope.add(name, Binding("import", node, value, conditional))
+                    self.import_aliases.setdefault(value, set()).add(name)
         elif isinstance(
             node, (ast.Assign, ast.AnnAssign, ast.NamedExpr, ast.AugAssign)
         ):

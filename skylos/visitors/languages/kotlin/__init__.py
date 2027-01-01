@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from skylos.core.safe_cache_io import read_text_no_symlink
+from skylos.core.safe_cache_io import read_text_no_symlink, source_file_max_bytes
 
 from ._lex import lex
 from .core import scan_symbols
@@ -61,7 +61,7 @@ def scan_kotlin_file(
             raise ValueError("unsupported Kotlin path")
         source = read_text_no_symlink(
             path,
-            max_bytes=MAX_KOTLIN_SOURCE_BYTES,
+            max_bytes=source_file_max_bytes(MAX_KOTLIN_SOURCE_BYTES),
             encoding="utf-8",
             errors="ignore",
         )

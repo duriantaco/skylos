@@ -1,7 +1,11 @@
 import ast
 from typing import cast
+from weakref import WeakKeyDictionary
 
 _PROTOCOL_MODULES = frozenset({"typing", "typing_extensions"})
+_TYPE_CHECKING_CACHE: WeakKeyDictionary[
+    ast.Module, tuple[dict[int, bool], frozenset[int], frozenset[int]]
+] = WeakKeyDictionary()
 
 
 def _protocol_import_bindings(module: ast.Module) -> tuple[set[str], set[str]]:
@@ -116,23 +120,88 @@ def _collect_type_checking_context(
     *,
     functions_only: bool | None,
 ) -> tuple[dict[int, bool], set[int]]:
-    has_candidate_import = any(
-        (
-            isinstance(node, ast.ImportFrom)
-            and node.module in _PROTOCOL_MODULES
-            and any(imported.name == "TYPE_CHECKING" for imported in node.names)
-        )
-        or (
-            isinstance(node, ast.Import)
-            and any(imported.name in _PROTOCOL_MODULES for imported in node.names)
-        )
-        for node in ast.walk(module)
-    )
-    if not has_candidate_import:
-        return {}, set()
+    cached = _TYPE_CHECKING_CACHE.get(module)
+    if cached is None:
+        cached = _compute_type_checking_context(module)
+        try:
+            _TYPE_CHECKING_CACHE[module] = cached
+        except TypeError:
+            pass
+    guard_branches, all_ids, function_ids = cached
+    if functions_only is None:
+        return dict(guard_branches), set()
+    if functions_only:
+        return dict(guard_branches), set(function_ids)
+    return dict(guard_branches), set(all_ids)
+
+
+def _compute_type_checking_context(
+    module: ast.Module,
+) -> tuple[dict[int, bool], frozenset[int], frozenset[int]]:
+    possible_sentinels: set[str] = set()
+    possible_modules: set[str] = set()
+    if_nodes: list[ast.If] = []
+    parents: dict[int, ast.AST] = {}
+    stack: list[ast.AST] = [module]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.ImportFrom):
+            if node.module in _PROTOCOL_MODULES:
+                for imported in node.names:
+                    if imported.name == "TYPE_CHECKING":
+                        possible_sentinels.add(imported.asname or imported.name)
+            continue
+        if isinstance(node, ast.Import):
+            for imported in node.names:
+                if imported.name in _PROTOCOL_MODULES:
+                    possible_modules.add(
+                        imported.asname or imported.name.split(".", 1)[0]
+                    )
+            continue
+        if isinstance(node, ast.If):
+            if_nodes.append(node)
+        elif isinstance(node, (ast.Name, ast.Constant, ast.Load, ast.Store, ast.Del)):
+            continue
+        for child in ast.iter_child_nodes(node):
+            parents[id(child)] = node
+            stack.append(child)
+
+    if not if_nodes or (not possible_sentinels and not possible_modules):
+        return {}, frozenset(), frozenset()
+
+    candidate_ancestors: set[int] = set()
+    has_nested_scope_candidate = False
+    for if_node in if_nodes:
+        test = if_node.test
+        while isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+            test = test.operand
+        if (
+            (isinstance(test, ast.Name) and test.id in possible_sentinels)
+            or (
+                isinstance(test, ast.Attribute)
+                and test.attr == "TYPE_CHECKING"
+                and isinstance(test.value, ast.Name)
+                and test.value.id in possible_modules
+            )
+        ):
+            cur: ast.AST | None = if_node
+            while cur is not None:
+                cur_id = id(cur)
+                if cur_id in candidate_ancestors:
+                    break
+                candidate_ancestors.add(cur_id)
+                if isinstance(
+                    cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+                ):
+                    has_nested_scope_candidate = True
+                cur = parents.get(cur_id)
+
+    if not candidate_ancestors:
+        return {}, frozenset(), frozenset()
 
     guard_branches: dict[int, bool] = {}
-    context_ids: set[int] = set()
+    all_context_ids: set[int] = set()
+    function_context_ids: set[int] = set()
 
     def mutated_type_checking_module(node: ast.Call) -> str | None:
         if (
@@ -432,10 +501,15 @@ def _collect_type_checking_context(
         class_function_typing_modules: set[str] | None = None,
         nested_function_unsafe_names: set[str] | None = None,
     ) -> None:
+        def has_candidate(branch: list[ast.stmt]) -> bool:
+            return any(id(stmt) in candidate_ancestors for stmt in branch)
+
         def scan_branch(
             branch: list[ast.stmt],
             shadowed_names: set[str] | None = None,
         ) -> None:
+            if not has_candidate(branch):
+                return
             branch_type_checking_names = set(type_checking_names)
             branch_typing_modules = set(typing_modules)
             if shadowed_names:
@@ -456,7 +530,14 @@ def _collect_type_checking_context(
                 nested_function_unsafe_names=nested_function_unsafe_names,
             )
 
-        for statement in statements:
+        last_candidate_idx = -1
+        for idx, stmt in enumerate(statements):
+            if id(stmt) in candidate_ancestors:
+                last_candidate_idx = idx
+        if last_candidate_idx < 0:
+            return
+
+        for statement in statements[: last_candidate_idx + 1]:
             if isinstance(statement, ast.Import):
                 for imported in statement.names:
                     local_name = imported.asname or imported.name.split(".", 1)[0]
@@ -480,6 +561,18 @@ def _collect_type_checking_context(
                         type_checking_names.add(local_name)
                 continue
 
+            if id(statement) not in candidate_ancestors:
+                if type_checking_names or typing_modules:
+                    statement_bindings = bound_names(statement)
+                    if isinstance(statement, ast.ClassDef):
+                        statement_bindings.update(class_external_names(statement))
+                    discard_bindings(
+                        statement_bindings,
+                        type_checking_names,
+                        typing_modules,
+                    )
+                continue
+
             if isinstance(statement, ast.If):
                 type_checking_branch = _type_checking_guard_branch(
                     statement.test,
@@ -494,27 +587,29 @@ def _collect_type_checking_context(
                     runtime_branch = (
                         statement.orelse if type_checking_branch else statement.body
                     )
-                    if functions_only is not None:
-                        for child_statement in guarded_branch:
-                            context_ids.update(
-                                id(child)
-                                for child in ast.walk(child_statement)
-                                if not functions_only
-                                or isinstance(
-                                    child,
-                                    (ast.FunctionDef, ast.AsyncFunctionDef),
-                                )
-                            )
-                    scan_branch(guarded_branch, bound_names(statement.test))
-                    scan_branch(runtime_branch, bound_names(statement.test))
+                    for child_statement in guarded_branch:
+                        for child in ast.walk(child_statement):
+                            child_id = id(child)
+                            all_context_ids.add(child_id)
+                            if isinstance(
+                                child, (ast.FunctionDef, ast.AsyncFunctionDef)
+                            ):
+                                function_context_ids.add(child_id)
+                    if has_candidate(guarded_branch) or has_candidate(runtime_branch):
+                        test_bindings = bound_names(statement.test)
+                        scan_branch(guarded_branch, test_bindings)
+                        scan_branch(runtime_branch, test_bindings)
                 else:
-                    scan_branch(statement.body, bound_names(statement.test))
-                    scan_branch(statement.orelse, bound_names(statement.test))
-                discard_bindings(
-                    bound_names(statement),
-                    type_checking_names,
-                    typing_modules,
-                )
+                    if has_candidate(statement.body) or has_candidate(statement.orelse):
+                        test_bindings = bound_names(statement.test)
+                        scan_branch(statement.body, test_bindings)
+                        scan_branch(statement.orelse, test_bindings)
+                if type_checking_names or typing_modules:
+                    discard_bindings(
+                        bound_names(statement),
+                        type_checking_names,
+                        typing_modules,
+                    )
                 continue
 
             if isinstance(statement, (ast.For, ast.AsyncFor)):
@@ -749,6 +844,10 @@ def _collect_type_checking_context(
         set(),
         set(),
         scope_kind="module",
-        nested_function_unsafe_names=closure_unsafe_names(module.body),
+        nested_function_unsafe_names=(
+            closure_unsafe_names(module.body)
+            if has_nested_scope_candidate
+            else None
+        ),
     )
-    return guard_branches, context_ids
+    return guard_branches, frozenset(all_context_ids), frozenset(function_context_ids)

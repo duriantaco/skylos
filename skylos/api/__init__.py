@@ -796,12 +796,26 @@ def detect_ai_code(git_root=None) -> dict:
     return _detect_ai_code(git_root, get_git_root_func=get_git_root)
 
 
+_MAX_BLAME_FILES = 200
+_BLAME_TIME_BUDGET_SECONDS = 15.0
+_MAX_BLAME_LINE_ARGS = 50
+
+
 def _get_blame_map(findings: list, git_root: str | None) -> dict:
+    import time
+
     if not git_root:
         return {}
+    root = Path(git_root).resolve()
+    context = GitContext.from_path(root)
     blame_map = {}
-    for file_path, lines in _collect_finding_lines(findings).items():
-        blame_map.update(_get_file_blame_map(git_root, file_path, lines))
+    deadline = time.monotonic() + _BLAME_TIME_BUDGET_SECONDS
+    for index, (file_path, lines) in enumerate(_collect_finding_lines(findings).items()):
+        if index >= _MAX_BLAME_FILES or time.monotonic() >= deadline:
+            break
+        blame_map.update(
+            _get_file_blame_map(git_root, file_path, lines, context=context)
+        )
     return blame_map
 
 
@@ -817,14 +831,21 @@ def _collect_finding_lines(findings: list) -> dict:
     return files_lines
 
 
-def _get_file_blame_map(git_root: str, file_path: str, lines: set[int]) -> dict:
+def _get_file_blame_map(
+    git_root: str,
+    file_path: str,
+    lines: set[int],
+    *,
+    context: GitContext | None = None,
+) -> dict:
     root = Path(git_root).resolve()
     candidate = root / file_path
     if candidate.is_symlink() or not candidate.is_file():
         return {}
 
     try:
-        context = GitContext.from_path(root)
+        if context is None:
+            context = GitContext.from_path(root)
         repo_path = context.relative_path(candidate)
         if repo_path is None:
             return {}
@@ -834,13 +855,17 @@ def _get_file_blame_map(git_root: str, file_path: str, lines: set[int]) -> dict:
         out = result.stdout
     except (subprocess.SubprocessError, OSError):
         return {}
-    return _parse_blame_output(file_path, out)
+    parsed = _parse_blame_output(file_path, out)
+    if len(lines) > _MAX_BLAME_LINE_ARGS:
+        return {k: v for k, v in parsed.items() if k[1] in lines}
+    return parsed
 
 
 def _build_blame_command(file_path: str, lines: set[int]) -> list[str]:
     cmd = ["git", "blame", "--porcelain"]
-    for line in sorted(lines):
-        cmd.extend(["-L", f"{line},{line}"])
+    if len(lines) <= _MAX_BLAME_LINE_ARGS:
+        for line in sorted(lines):
+            cmd.extend(["-L", f"{line},{line}"])
     cmd.extend(["--", file_path])
     return cmd
 

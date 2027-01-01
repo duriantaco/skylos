@@ -29,6 +29,7 @@ from skylos.core.linter import LinterVisitor
 from skylos.core.safe_cache_io import (
     read_project_text_no_symlink,
     read_text_no_symlink,
+    source_file_max_bytes,
     strip_utf8_bom,
 )
 from skylos.rules.danger.calls import DangerousCallsRule
@@ -117,8 +118,9 @@ def _file_and_module(file_or_args, mod):
 
 
 def _read_python_source(file, project_root=None) -> str:
+    max_bytes = source_file_max_bytes(MAX_PYTHON_SOURCE_BYTES)
     read_kwargs = {
-        "max_bytes": MAX_PYTHON_SOURCE_BYTES,
+        "max_bytes": max_bytes,
         "encoding": "utf-8",
     }
     if project_root is None:
@@ -128,7 +130,7 @@ def _read_python_source(file, project_root=None) -> str:
     if source is None:
         raise SourceReadError(
             "source must be a regular, non-symlink UTF-8 file no larger than "
-            f"{MAX_PYTHON_SOURCE_BYTES} bytes"
+            f"{max_bytes} bytes"
         )
     # Python skips a leading byte-order mark; ast.parse(str) does not.
     return strip_utf8_bom(source)
@@ -369,6 +371,7 @@ def _run_visitors(
     framework_visitor.visit(prepared.tree)
     framework_visitor.finalize()
     visitor = options.visitor_class(mod, file)
+    visitor._source = prepared.source
     visitor.visit(prepared.tree)
     visitor.finalize()
     _copy_framework_metadata(framework_visitor, visitor)

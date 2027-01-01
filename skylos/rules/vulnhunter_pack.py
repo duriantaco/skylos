@@ -1,6 +1,7 @@
 """Run the bundled static rules using a locally installed Semgrep CLI."""
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -42,7 +43,19 @@ def run_pack(target: Path, output_format: str) -> int:
             command.append(f"--{output_format}")
         command.append(str(target.resolve()))
         try:
-            status = subprocess.run(command, check=False).returncode
+            semgrep_timeout = max(10, int(os.getenv("SKYLOS_SEMGREP_TIMEOUT", "300")))
+        except ValueError:
+            semgrep_timeout = 300
+        try:
+            status = subprocess.run(
+                command, check=False, timeout=semgrep_timeout
+            ).returncode
+        except subprocess.TimeoutExpired:
+            print(
+                f"VulnHunter rule pack timed out after {semgrep_timeout}s.",
+                file=sys.stderr,
+            )
+            return 2
         except OSError as error:
             print(f"Could not launch Semgrep: {error}", file=sys.stderr)
             return 2

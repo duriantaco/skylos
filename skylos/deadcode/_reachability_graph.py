@@ -30,6 +30,8 @@ from skylos.deadcode._reachability_receivers import (
 if TYPE_CHECKING:
     from skylos.visitors.base import Definition
 
+_MISSING = object()
+
 
 @dataclass(frozen=True)
 class SourceReference:
@@ -67,6 +69,8 @@ class SourceIndex:
     local_functions: dict[str, Bindings] = field(
         default_factory=lambda: defaultdict(dict)
     )
+    _qualified_cache: dict[str, Binding | None] = field(default_factory=dict)
+    _cache_qualified: bool = False
     module_calls: set[ast.Call] = field(default_factory=set)
     _caller_names: CallerNames | None = None
     _run_time_doors: RunTimeDoors | None = None
@@ -104,14 +108,22 @@ class SourceIndex:
         module.functions[node.lineno] = key
 
     def qualified(self, name: str, seen: tuple[str, ...] = ()) -> Binding | None:
+        if not seen and self._cache_qualified:
+            cached = self._qualified_cache.get(name, _MISSING)
+            if cached is not _MISSING:
+                return cached
         if name in seen or len(seen) >= 24:
             return None
         parts = name.split(".")
+        result = None
         for end in range(len(parts), 0, -1):
             modules = self.module_names.get(".".join(parts[:end]), ())
             if len(modules) == 1:
-                return self._module_member(modules[0], name, parts, end, seen)
-        return None
+                result = self._module_member(modules[0], name, parts, end, seen)
+                break
+        if not seen and self._cache_qualified:
+            self._qualified_cache[name] = result
+        return result
 
     def _module_member(
         self,
@@ -137,33 +149,46 @@ class SourceIndex:
                 return ("symbol", key)
         return None
 
+    def resolve_name(
+        self, name: str, module: ModuleInfo, local: Bindings
+    ) -> Binding | None:
+        binding = local.get(name, _MISSING)
+        if binding is _MISSING:
+            class_name = getattr(local, "class_name", "")
+            if class_name and name.startswith("__") and not name.endswith("__"):
+                name = namespace_name(class_name, name)
+            binding = module.bindings.get(name)
+        if binding is not None and binding[0] == QUALIFIED_BINDING:
+            return self.qualified(binding[1])
+        return binding
+
     def resolve(
         self, node: ast.AST, module: ModuleInfo, local: Bindings
     ) -> Binding | None:
-        binding = None
-        class_name = getattr(local, "class_name", "")
-        if isinstance(node, ast.Name):
-            binding = (
-                local.get(node.id)
-                if node.id in local
-                else module.bindings.get(namespace_name(class_name, node.id))
-            )
-            if binding and binding[0] == QUALIFIED_BINDING:
-                binding = self.qualified(binding[1])
-        elif isinstance(node, ast.Attribute):
+        node_type = type(node)
+        if node_type is ast.Name:
+            return self.resolve_name(node.id, module, local)
+        if node_type is ast.Attribute:
             base = self.resolve(node.value, module, local)
-            name = namespace_name(class_name, node.attr)
-            if base and base[0] == MODULE_BINDING:
-                binding = self.qualified(f"{base[1]}.{name}")
+            if base is None:
+                return None
+            attr = node.attr
+            class_name = getattr(local, "class_name", "")
+            if class_name and attr.startswith("__") and not attr.endswith("__"):
+                name = namespace_name(class_name, attr)
             else:
-                binding = self.receiver_member(base, name)
-                if base and base[0] == INSTANCE_BINDING and node.attr == "__class__":
-                    binding = (CLASS_BINDING, base[1])
-        elif isinstance(node, ast.Call):
+                name = attr
+            if base[0] == MODULE_BINDING:
+                return self.qualified(f"{base[1]}.{name}")
+            binding = self.receiver_member(base, name)
+            if base[0] == INSTANCE_BINDING and attr == "__class__":
+                return (CLASS_BINDING, base[1])
+            return binding
+        if node_type is ast.Call:
             constructor = self.resolve(node.func, module, local)
             if constructor and constructor[0] == CLASS_BINDING:
-                binding = (INSTANCE_BINDING, constructor[1])
-        return binding
+                return (INSTANCE_BINDING, constructor[1])
+        return None
 
     def escaped_symbols(self, binding: Binding | None) -> frozenset[str]:
         cached = self.binding_targets.get(binding)
@@ -332,7 +357,11 @@ class ReferenceGraph:
     ) -> None:
         start = getattr(node, "lineno", 0)
         end = getattr(node, "end_lineno", start)
-        if 0 < start <= end and end - start < 64:
+        if start == end:
+            if start > 0:
+                self.references[path, start].append(reference)
+            return
+        if 0 < start < end and end - start < 64:
             for line in range(start, end + 1):
                 self.references[path, line].append(reference)
 

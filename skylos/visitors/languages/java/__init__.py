@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from skylos.core.safe_cache_io import read_bytes_no_symlink, source_file_max_bytes
+
 from .core import JavaCore
 from .danger import scan_danger
 from .quality import scan_quality
@@ -30,8 +32,9 @@ def scan_java_file(
         config = {}
 
     try:
-        with open(file_path, "rb") as f:
-            source = f.read()
+        source = read_bytes_no_symlink(file_path, max_bytes=source_file_max_bytes())
+        if source is None:
+            raise OSError("unreadable or oversized Java source file")
     except Exception:
         return (
             [],

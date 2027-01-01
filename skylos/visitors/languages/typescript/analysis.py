@@ -5081,6 +5081,9 @@ def _has_shebang(path: str) -> bool:
         return True
 
 
+_NAME_SEARCH_WORD_RE = re.compile(r"[\w$-]+")
+
+
 def _names_written_elsewhere(project_root: str, candidates: set[str], exclude_folders):
     """Candidates whose file name (without extension) another repository file writes.
 
@@ -5095,11 +5098,29 @@ def _names_written_elsewhere(project_root: str, candidates: set[str], exclude_fo
             stems.setdefault(stem, set()).add(path)
     if not stems:
         return set()
-    pattern = re.compile(
-        r"(?<![\w$-])("
-        + "|".join(sorted((re.escape(stem) for stem in stems), key=len, reverse=True))
-        + r")(?![\w$-])"
-    )
+    stem_keys = frozenset(stems)
+    fallback = None
+    if any(not _NAME_SEARCH_WORD_RE.fullmatch(name) for name in stems):
+        fallback = re.compile(
+            r"(?<![\w$-])("
+            + "|".join(sorted(map(re.escape, stems), key=len, reverse=True))
+            + r")(?![\w$-])"
+        )
+    skip_dirs = set(_NAME_SEARCH_SKIPPED_DIRS) | {
+        "dist",
+        "build",
+        ".next",
+        ".nuxt",
+        "target",
+        "coverage",
+        "vendor",
+        ".venv",
+        "__pycache__",
+    }
+    for folder in exclude_folders or ():
+        name = str(folder).replace("\\", "/").rstrip("/")
+        if name and "/" not in name and "*" not in name:
+            skip_dirs.add(name)
     named: set[str] = set()
     root = os.path.realpath(project_root)
     walked = 0
@@ -5108,7 +5129,7 @@ def _names_written_elsewhere(project_root: str, candidates: set[str], exclude_fo
         subdirectories[:] = [
             name
             for name in subdirectories
-            if name not in _NAME_SEARCH_SKIPPED_DIRS
+            if name not in skip_dirs
             and not os.path.islink(os.path.join(directory, name))
         ]
         for name in names:
@@ -5133,8 +5154,12 @@ def _names_written_elsewhere(project_root: str, candidates: set[str], exclude_fo
             if b"\0" in data[:8192]:
                 continue
             text = data.decode("utf-8", errors="replace")
-            for match in pattern.finditer(text):
-                for candidate in stems.get(match.group(1), ()):
+            if fallback is None:
+                matched_tokens = stem_keys.intersection(_NAME_SEARCH_WORD_RE.findall(text))
+            else:
+                matched_tokens = {match.group(1) for match in fallback.finditer(text)}
+            for token in matched_tokens:
+                for candidate in stems[token]:
                     if candidate != path:
                         named.add(candidate)
             if len(named) == len(candidates):
@@ -5763,27 +5788,29 @@ def find_unused_ts_exports(
 
     api_surface = set()
     if wildcard_edges:
-        reexported_by = defaultdict(set)
+        reexported_from = defaultdict(set)
+        all_wildcard_nodes = set()
         for reexporter, sources in wildcard_edges.items():
+            reexp_real = os.path.realpath(reexporter)
+            all_wildcard_nodes.add(reexp_real)
             for src in sources:
-                reexported_by[os.path.realpath(src)].add(os.path.realpath(reexporter))
+                src_real = os.path.realpath(src)
+                all_wildcard_nodes.add(src_real)
+                reexported_from[reexp_real].add(src_real)
 
-        for src_real in reexported_by:
-            visited = set()
-            queue = [src_real]
-            reaches_entry = False
-            while queue:
-                current = queue.pop()
-                if current in visited:
-                    continue
-                visited.add(current)
-                if _is_ts_reachability_root(current, entry_points):
-                    reaches_entry = True
-                    break
-                for parent in reexported_by.get(current, []):
-                    queue.append(parent)
-            if reaches_entry:
-                api_surface.add(src_real)
+        queue = [
+            node
+            for node in all_wildcard_nodes
+            if _is_ts_reachability_root(node, entry_points)
+        ]
+        visited = set(queue)
+        while queue:
+            current = queue.pop()
+            for child in reexported_from.get(current, ()):
+                api_surface.add(child)
+                if child not in visited:
+                    visited.add(child)
+                    queue.append(child)
 
     findings = []
     for defn in demoted_exports:

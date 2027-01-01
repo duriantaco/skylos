@@ -563,15 +563,15 @@ def _similarity(a: str, b: str, threshold: float | None = None) -> float:
     if a == b:
         return 1.0
 
-    if _fast_similarity is not None:
-        return _fast_similarity(a, b)
-
     if threshold is not None:
         total_len = len(a) + len(b)
         if total_len == 0:
             return 1.0
         if (2 * min(len(a), len(b)) / total_len) < threshold:
             return 0.0
+
+    if _fast_similarity is not None:
+        return _fast_similarity(a, b)
 
     matcher = SequenceMatcher(a=a, b=b)
     if threshold is not None and matcher.quick_ratio() < threshold:

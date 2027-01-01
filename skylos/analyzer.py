@@ -890,9 +890,17 @@ _REFERENCE_LANGUAGE_FAMILIES = {
 
 
 def _reference_language_family(filename):
-    if not isinstance(filename, (str, Path)):
+    if isinstance(filename, Path):
+        return _REFERENCE_LANGUAGE_FAMILIES.get(filename.suffix.lower())
+    if not isinstance(filename, str):
         return None
-    return _REFERENCE_LANGUAGE_FAMILIES.get(Path(filename).suffix.lower())
+    if filename.endswith(("/", "\\")):
+        return _REFERENCE_LANGUAGE_FAMILIES.get(Path(filename).suffix.lower())
+    slash = max(filename.rfind("/"), filename.rfind("\\"))
+    dot = filename.rfind(".", slash + 1)
+    if dot <= slash + 1:
+        return None
+    return _REFERENCE_LANGUAGE_FAMILIES.get(filename[dot:].lower())
 
 
 _URLLIB_REQUEST_HANDLER_BASES = {
@@ -3557,11 +3565,16 @@ class Skylos:
 
             try:
                 rust_files = _fast_discover(str(p), ext_list, simple_excludes)
+                exclude_match = (
+                    exclusion_matcher(root, exclude_folders)
+                    if exclude_folders
+                    else None
+                )
                 all_files = [
-                    Path(f)
+                    fp
                     for f in rust_files
-                    if Path(f).suffix.lower() in exts
-                    and not should_exclude_path(Path(f), root, exclude_folders)
+                    if (fp := Path(f)).suffix.lower() in exts
+                    and (exclude_match is None or not exclude_match(fp))
                 ]
             except Exception:
                 all_files = discover_source_files(
@@ -5982,6 +5995,9 @@ class Skylos:
 
         tick_every = int(os.getenv("SKYLOS_MARKREFS_TICK", str(MARKREFS_TICK_DEFAULT)))
         rust_project = getattr(self, "_rust_project", None)
+        dart_bound_files = getattr(self, "_dart_bound_files", ())
+        ref_file_str_cache: dict[object, str] = {}
+        ref_file_family_cache: dict[object, str | None] = {}
 
         for ref, ref_file in counted_items(
             self.refs,
@@ -5990,11 +6006,18 @@ class Skylos:
             len(self.refs),
             interval=max(1, tick_every),
         ):
-            ref_family = _source_family(ref_file)
+            ref_file_str = ref_file_str_cache.get(ref_file)
+            if ref_file_str is None:
+                ref_file_str = str(ref_file)
+                ref_file_str_cache[ref_file] = ref_file_str
+                ref_file_family_cache[ref_file] = (
+                    _source_family(ref_file_str)
+                    if isinstance(ref_file, (str, Path))
+                    else None
+                )
+            ref_family = ref_file_family_cache[ref_file]
 
-            if ref_family == "dart" and str(ref_file) in getattr(
-                self, "_dart_bound_files", ()
-            ):
+            if ref_family == "dart" and ref_file_str in dart_bound_files:
                 # The project binder has resolved this file's references in
                 # its Dart library/import scope. Bare-name fallback would
                 # incorrectly credit private members in unrelated libraries.
@@ -6013,7 +6036,7 @@ class Skylos:
                         self.defs[original].references += 1
                 continue
 
-            if str(ref_file).endswith(_CSHARP_SOURCE_EXTS):
+            if ref_family != "python" and ref_file_str.endswith(_CSHARP_SOURCE_EXTS):
                 if csharp_references.mark(ref, ref_file):
                     continue
                 if ref.startswith("@type:"):
@@ -6175,7 +6198,7 @@ class Skylos:
                 if same_name and all(d.type == "method" for d in same_name):
                     continue
 
-            file_key = f"{ref_file}:{ref}"
+            file_key = f"{ref_file_str}:{ref}"
             if (
                 reexport_credited_originals
                 and file_key not in self.defs
@@ -6764,31 +6787,33 @@ class Skylos:
                     elif method.simple_name.startswith("action_"):
                         method.references += 1
 
-        referenced_visitor_prefixes = tuple(
-            f"{name}."
+        referenced_class_names = {
+            name
             for name, definition in self.defs.items()
-            if definition.type == "class"
-            and definition.references > 0
+            if definition.type == "class" and definition.references > 0
             and name in verified_visitors
-        )
-        for definition in self.defs.values():
-            if definition.type not in ("method", "variable"):
-                continue
+        }
+        if referenced_class_names:
+            for definition in self.defs.values():
+                if definition.type not in ("method", "variable"):
+                    continue
 
-            if definition.references > 0:
-                continue
+                if definition.references > 0:
+                    continue
 
-            if not (
-                definition.simple_name.startswith("visit_")
-                or definition.simple_name.startswith("leave_")
-                or definition.simple_name.startswith("transform_")
-            ):
-                continue
+                if not (
+                    definition.simple_name.startswith("visit_")
+                    or definition.simple_name.startswith("leave_")
+                    or definition.simple_name.startswith("transform_")
+                ):
+                    continue
 
-            if referenced_visitor_prefixes and definition.name.startswith(
-                referenced_visitor_prefixes
-            ):
-                definition.references += 1
+                ancestor = definition.name
+                while "." in ancestor:
+                    ancestor = ancestor.rsplit(".", 1)[0]
+                    if ancestor in referenced_class_names:
+                        definition.references += 1
+                        break
 
         http_handler_metadata = {
             "protocol_version",
@@ -7163,6 +7188,7 @@ class Skylos:
         include_review_proofs=False,
         review_config=None,
         enable_dead_code=True,
+        include_bulk_context=True,
     ):
         from skylos.reporting.result_builder import build_analysis_result
 
@@ -7199,6 +7225,7 @@ class Skylos:
             include_review_proofs=include_review_proofs,
             review_config=review_config,
             enable_dead_code=enable_dead_code,
+            include_bulk_context=include_bulk_context,
         )
 
     @releases_python_ast_cache
@@ -7233,7 +7260,9 @@ class Skylos:
         changed_file_exclude_folders=None,
         config_exclude_folders=None,
         enable_dead_code=True,
-    ) -> str:
+        _return_dict=False,
+        _include_bulk_context=True,
+    ) -> str | dict:
         if not isinstance(path, (str, list, tuple)):
             raise TypeError(
                 f"path must be str, list, or tuple, got {type(path).__name__}"
@@ -8042,11 +8071,16 @@ class Skylos:
 
         try:
             start_phase(progress_callback, "file analysis", total=len(files))
+            raw_jobs = os.getenv("SKYLOS_JOBS", "0").strip()
+            try:
+                resolved_jobs = max(0, int(raw_jobs)) if raw_jobs else 0
+            except ValueError:
+                resolved_jobs = 0
             outs = run_proc_file_parallel(
                 files,
                 modmap,
                 extra_visitors=extra_visitors,
-                jobs=int(os.getenv("SKYLOS_JOBS", "0")),
+                jobs=resolved_jobs,
                 progress_callback=progress_callback,
                 custom_rules_data=custom_rules_data,
                 changed_files=changed_files,
@@ -8075,10 +8109,12 @@ class Skylos:
                     )
                 )
 
-            for file, out in counted_items(
-                zip(files, outs), progress_callback, "combining file results", len(files),
-                path_of=lambda item: item[0],
+            for idx, file in counted_items(
+                enumerate(files), progress_callback, "combining file results", len(files),
+                path_of=lambda item: item[1],
             ):
+                out = outs[idx]
+                outs[idx] = None
                 if isinstance(out, WorkerCrash):
                     timed_out = isinstance(out, WorkerTimeout)
                     analysis_errors.append(
@@ -8360,9 +8396,18 @@ class Skylos:
                             elif file_source_lines:
                                 src_lines = file_source_lines
                             else:
-                                src = Path(file).read_text(
-                                    encoding="utf-8", errors="ignore"
+                                src = read_project_text_no_symlink(
+                                    root,
+                                    Path(file),
+                                    max_bytes=MAX_SECRET_CONFIG_BYTES,
+                                    encoding="utf-8",
+                                    errors="ignore",
                                 )
+                                if src is None:
+                                    analysis_errors.append(
+                                        _secret_config_read_error_payload(Path(file))
+                                    )
+                                    continue
                                 src_lines = src.splitlines(True)
                             rel = str(Path(file).relative_to(root))
                             f_ignore = per_file_ignore_lines.get(str(file), set())
@@ -8430,6 +8475,7 @@ class Skylos:
                             )
                             check_diagnostics.append(_secret_analysis_failure(file, exc))
 
+            del outs
             if enable_secrets and _secrets_scan_ctx is not None:
                 start_phase(progress_callback, "configuration secrets")
                 scanned = set(secret_scanned_files)
@@ -8745,23 +8791,39 @@ class Skylos:
                             class_methods[class_name] = set()
                         class_methods[class_name].add(method_name)
 
-            for class_name, methods in class_methods.items():
-                if class_name in self._global_protocol_classes:
-                    continue
+            eligible_protocols = {
+                proto_name: proto_methods
+                for proto_name, proto_methods in self._global_protocol_method_names.items()
+                if proto_methods and len(proto_methods) >= 3
+            }
+            if eligible_protocols:
+                method_to_protocols = defaultdict(list)
+                for proto_name, proto_methods in eligible_protocols.items():
+                    for method_name in proto_methods:
+                        method_to_protocols[method_name].append(proto_name)
 
-                if class_name in self._global_protocol_implementers:
-                    continue
-
-                for protocol_methods in self._global_protocol_method_names.values():
-                    if not protocol_methods or len(protocol_methods) < 3:
+                for class_name, methods in class_methods.items():
+                    if class_name in self._global_protocol_classes:
                         continue
 
-                    matching = methods & protocol_methods
-                    match_ratio = len(matching) / len(protocol_methods)
+                    if class_name in self._global_protocol_implementers:
+                        continue
 
-                    if match_ratio >= 0.7 and len(matching) >= 3:
-                        self._duck_typed_implementers.add(class_name)
-                        break
+                    if len(methods) < 3:
+                        continue
+
+                    overlap_counts = Counter()
+                    for method_name in methods:
+                        for proto_name in method_to_protocols.get(method_name, ()):
+                            overlap_counts[proto_name] += 1
+
+                    for proto_name, match_count in overlap_counts.items():
+                        if match_count < 3:
+                            continue
+                        proto_len = len(eligible_protocols[proto_name])
+                        if (match_count / proto_len) >= 0.7:
+                            self._duck_typed_implementers.add(class_name)
+                            break
 
             class_names = {
                 (_reference_language_family(definition.filename), definition.name)
@@ -10813,6 +10875,7 @@ class Skylos:
             include_review_proofs=include_review_proofs,
             review_config=project_cfg,
             enable_dead_code=enable_dead_code,
+            include_bulk_context=_include_bulk_context,
         )
         result["analysis_summary"]["enum_member_analysis"] = enum_member_coverage
         result["analysis_summary"]["namespace_member_analysis"] = (
@@ -10893,6 +10956,8 @@ class Skylos:
             | normalize_rule_ids(required_config_rules),
         )
 
+        if _return_dict:
+            return result
         return json.dumps(result, indent=2)
 
 
@@ -11077,7 +11142,9 @@ def analyze(
     changed_file_exclude_folders=None,
     config_exclude_folders=None,
     enable_dead_code=True,
-) -> str:
+    _return_dict=False,
+    _include_bulk_context=True,
+) -> str | dict:
     return Skylos().analyze(
         path,
         thr=conf,
@@ -11107,6 +11174,8 @@ def analyze(
         changed_file_exclude_folders=changed_file_exclude_folders,
         config_exclude_folders=config_exclude_folders,
         enable_dead_code=enable_dead_code,
+        _return_dict=_return_dict,
+        _include_bulk_context=_include_bulk_context,
     )
 
 

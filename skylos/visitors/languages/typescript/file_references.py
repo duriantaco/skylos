@@ -57,6 +57,11 @@ from pathlib import Path
 
 import yaml
 
+from skylos.analysis.ast_cache import (
+    MODE_SAFE_IGNORE_1MB,
+    load_python_module,
+    run_memo,
+)
 from skylos.core.file_discovery import discover_source_files
 from skylos.core.js_ast import call_arguments
 from skylos.deadcode.python_source_proofs import _PythonReferenceProof, _scope_nodes
@@ -176,14 +181,69 @@ _RUST_INCLUDES = frozenset(
     for module in (b"", b"std::", b"core::")
     for name in (b"include_str", b"include_bytes")
 )
-_TEMPLATE_COMMENT_RES = (
-    re.compile(r"<!--[\s\S]*?-->"),
-    re.compile(r"{#[\s\S]*?#}"),
-    re.compile(r"{%-?\s*comment\s*-?%}[\s\S]*?{%-?\s*endcomment\s*-?%}"),
-)
-_CONDITIONAL_COMMENT_RE = re.compile(
-    r"<!--\[if\b[^\]>]*\]>(?P<body>[\s\S]*?)<!\[endif\]-->"
-)
+_DJANGO_COMMENT_OPEN_RE = re.compile(r"\{%-?\s*comment\s*-?%\}")
+_DJANGO_COMMENT_CLOSE_RE = re.compile(r"\{%-?\s*endcomment\s*-?%\}")
+_CONDITIONAL_COMMENT_OPEN_RE = re.compile(r"<!--\[if\b[^\]>]*\]>")
+
+
+def _strip_delimited(source: str, start_tok: str, end_tok: str) -> str:
+    if start_tok not in source or end_tok not in source:
+        return source
+    out = []
+    pos = 0
+    end_len = len(end_tok)
+    while True:
+        start = source.find(start_tok, pos)
+        if start == -1:
+            out.append(source[pos:])
+            break
+        end = source.find(end_tok, start + len(start_tok))
+        if end == -1:
+            out.append(source[pos:])
+            break
+        out.append(source[pos:start])
+        pos = end + end_len
+    return "".join(out)
+
+
+def _strip_django_comments(source: str) -> str:
+    if "comment" not in source:
+        return source
+    out = []
+    pos = 0
+    while True:
+        open_match = _DJANGO_COMMENT_OPEN_RE.search(source, pos)
+        if open_match is None:
+            out.append(source[pos:])
+            break
+        close_match = _DJANGO_COMMENT_CLOSE_RE.search(source, open_match.end())
+        if close_match is None:
+            out.append(source[pos:])
+            break
+        out.append(source[pos : open_match.start()])
+        pos = close_match.end()
+    return "".join(out)
+
+
+def _unwrap_conditional_comments(source: str) -> str:
+    if "<!--[if" not in source or "<![endif]-->" not in source:
+        return source
+    out = []
+    pos = 0
+    end_tok = "<![endif]-->"
+    while True:
+        open_match = _CONDITIONAL_COMMENT_OPEN_RE.search(source, pos)
+        if open_match is None:
+            out.append(source[pos:])
+            break
+        end = source.find(end_tok, open_match.end())
+        if end == -1:
+            out.append(source[pos:])
+            break
+        out.append(source[pos : open_match.start()])
+        out.append(source[open_match.end() : end])
+        pos = end + len(end_tok)
+    return "".join(out)
 _SCRIPT_RUNNERS = frozenset({"node", "nodejs", "tsx", "ts-node", "bun", "deno", "k6"})
 _PACKAGE_LAUNCHERS = frozenset({"yarn", "pnpm", "bunx", "pnpx"})
 _LAUNCHER_SUBCOMMANDS = frozenset({"exec", "dlx", "run"})
@@ -488,15 +548,21 @@ def _shell_load_paths(source: str):
                 command.append(token)
 
 
-def _python_load_paths(source: str):
+def _python_load_paths(source: str, path: Path | None = None):
     # The resolved process call must start at an imported module. Python
     # normalizes non-ASCII identifiers, so only reject ASCII source here.
     if source.isascii() and not _PROCESS_IMPORT_ROOT.search(source):
         return
-    try:
-        tree = ast.parse(source)
-    except (SyntaxError, ValueError, RecursionError):
-        return
+    tree = None
+    if path is not None:
+        _cached_src, cached_tree = load_python_module(path, MODE_SAFE_IGNORE_1MB)
+        if _cached_src == source:
+            tree = cached_tree
+    if tree is None:
+        try:
+            tree = ast.parse(source)
+        except (SyntaxError, ValueError, RecursionError):
+            return
     imports = {}
     assignments = {}
     rebound = set()
@@ -731,13 +797,9 @@ def _script_tag_sources(node: ast.AST, *, classic_only: bool = False):
                 yield "expression", (expressions[marker], prefix)
 
 
-def _conditional_comment_body(match) -> str:
-    return match.group("body")
-
-
 def _markdown_commands(source: str):
     """Lines of fenced shell code blocks; never prose, code spans or links."""
-    source = _TEMPLATE_COMMENT_RES[0].sub("", source)
+    source = _strip_delimited(source, "<!--", "-->")
     fence = None
     shell = False
     for line in source.splitlines():
@@ -766,16 +828,17 @@ def _markdown_commands(source: str):
 def _reference_texts(path: Path, source: str):
     suffix = path.suffix.lower()
     if suffix in _PYTHON_SUFFIXES:
-        yield from _python_load_paths(source)
+        yield from _python_load_paths(source, path=path)
         return
     if suffix in _MARKDOWN_SUFFIXES:
         for command in _markdown_commands(source):
             yield from _shell_load_paths(command)
         return
     if suffix in _TEMPLATE_SUFFIXES:
-        source = _CONDITIONAL_COMMENT_RE.sub(_conditional_comment_body, source)
-        for pattern in _TEMPLATE_COMMENT_RES:
-            source = pattern.sub("", source)
+        source = _unwrap_conditional_comments(source)
+        source = _strip_delimited(source, "<!--", "-->")
+        source = _strip_delimited(source, "{#", "#}")
+        source = _strip_django_comments(source)
         parser = _ScriptSources()
         parser.feed(source)
         yield from parser.paths
@@ -1434,17 +1497,44 @@ def collect_ts_path_references(
     targets that a non-JS/TS file names; ``edges`` maps a target to the
     analysed JS/TS files that name it outside an import specifier.
     """
-    roots: set[str] = set()
-    edges: dict[str, set[str]] = defaultdict(set)
     if not targets:
-        return roots, edges
+        return set(), defaultdict(set)
     try:
         root_path = Path(project_root).resolve(strict=True)
     except OSError:
-        return roots, edges
+        return set(), defaultdict(set)
     if not root_path.is_dir():
-        return roots, edges
+        return set(), defaultdict(set)
     root = str(root_path)
+    memo_key = (
+        "collect_ts_path_references",
+        root,
+        frozenset(js_files),
+        frozenset(targets),
+        tuple(sorted(str(folder) for folder in (exclude_folders or ()))),
+    )
+    frozen_roots, frozen_edges = run_memo(
+        memo_key,
+        lambda: _collect_ts_path_references_uncached(
+            root_path, root, js_files, targets, exclude_folders=exclude_folders
+        ),
+    )
+    edges: dict[str, set[str]] = defaultdict(set)
+    for target, referrers in frozen_edges:
+        edges[target] = set(referrers)
+    return set(frozen_roots), edges
+
+
+def _collect_ts_path_references_uncached(
+    root_path: Path,
+    root: str,
+    js_files: set[str],
+    targets: set[str],
+    *,
+    exclude_folders=None,
+) -> tuple[frozenset[str], tuple[tuple[str, frozenset[str]], ...]]:
+    roots: set[str] = set()
+    edges: dict[str, set[str]] = defaultdict(set)
     index = ScriptIndex(root, js_files)
     names = _target_names(targets)
 
@@ -1493,12 +1583,14 @@ def collect_ts_path_references(
         ]
         if python_files:
             from skylos.deadcode.python_browser_effects import project_script_entry_files
-            from skylos.deadcode.python_project_sources import ProjectSourceIndex
+            from skylos.deadcode.python_project_sources import (
+                shared_project_source_index,
+            )
 
-            project_index = ProjectSourceIndex(root_path, python_files)
+            project_index = shared_project_source_index(root_path, python_files)
             roots.update(
                 str(path)
-                for path in project_script_entry_files(project_index)
+                for path in project_script_entry_files(project_index, base_only=True)
                 if str(path) in targets
             )
     if roots != targets:
@@ -1551,4 +1643,4 @@ def collect_ts_path_references(
                 if target is not None and target != js_file:
                     edges[target].add(js_file)
 
-    return roots, edges
+    return frozenset(roots), tuple((k, frozenset(v)) for k, v in edges.items())

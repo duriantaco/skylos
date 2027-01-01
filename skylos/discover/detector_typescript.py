@@ -79,7 +79,7 @@ FLOATING_MODEL_ALIASES = {
 
 PINNED_MODEL_RE = re.compile(r"-\d{4}-?\d{2}-?\d{2}")
 IMPORT_RE = re.compile(
-    r"import\s+(?P<clause>.+?)\s+from\s+['\"](?P<source>[^'\"]+)['\"]",
+    r"\bimport\s+(?P<clause>[^\s;][^;]{0,2000}?)\s+from\s+['\"](?P<source>[^'\"]+)['\"]",
     re.DOTALL,
 )
 REQUIRE_DESTRUCT_RE = re.compile(
@@ -190,6 +190,9 @@ class TSClient:
     model_value: str = ""
 
 
+_MAX_TS_DISCOVER_BYTES = 2_000_000
+
+
 def collect_typescript_files(root: Path, exclude_folders: set[str]) -> list[Path]:
     return sorted(
         path for path in iter_discovery_files(root, exclude_folders)
@@ -203,6 +206,8 @@ def scan_typescript_file(
     root: Path, ts_file: Path
 ) -> tuple[str, list[LLMIntegration]] | None:
     try:
+        if ts_file.is_symlink() or ts_file.stat().st_size > _MAX_TS_DISCOVER_BYTES:
+            return None
         source_bytes = ecmascript_parser_bytes(ts_file.read_bytes())
     except (OSError, UnicodeError):
         return None

@@ -105,6 +105,7 @@ def _find_repo_root() -> Path:
                 read_only_git_command(["rev-parse", "--show-toplevel"]),
                 stderr=subprocess.DEVNULL,
                 env=read_only_git_environment(),
+                timeout=10,
             )
             .decode()
             .strip()

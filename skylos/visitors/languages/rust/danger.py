@@ -3097,6 +3097,9 @@ class _SecurityFlow(ValueFlow, ProjectTypes, _ScopeAttributes):
         import os
 
         for target in targets:
+            if target.is_symlink():
+                yield None
+                return
             if target.is_file():
                 yield target
             elif target.is_dir():
@@ -3104,7 +3107,11 @@ class _SecurityFlow(ValueFlow, ProjectTypes, _ScopeAttributes):
                 for dirpath, dirnames, filenames in os.walk(
                     target, followlinks=False, onerror=errors.append
                 ):
-                    dirnames.sort()
+                    dirnames[:] = sorted(
+                        name for name in dirnames
+                        if name not in {".git", "target", "vendor", "node_modules"}
+                        and not os.path.islink(os.path.join(dirpath, name))
+                    )
                     base = Path(dirpath)
                     for filename in sorted(filenames):
                         candidate = base / filename
@@ -3129,6 +3136,9 @@ class _SecurityFlow(ValueFlow, ProjectTypes, _ScopeAttributes):
                 self._child_words_cache["words"] = None
                 return None
             try:
+                if file.is_symlink() or file.stat().st_size > 2_000_000:
+                    self._child_words_cache["words"] = None
+                    return None
                 text = file.read_text(encoding="utf-8", errors="ignore")
             except OSError:
                 self._child_words_cache["words"] = None

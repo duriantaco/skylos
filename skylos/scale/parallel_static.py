@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
 import signal
+import time
 from threading import TIMEOUT_MAX
 
 from skylos.analysis.ast_cache import (
@@ -13,6 +14,11 @@ from skylos.analysis.ast_cache import (
 )
 from skylos.analysis.progress import active_file, forward_activity
 from skylos.analysis.worker_cache import SecurityUnitCache, security_units
+from skylos.scale.file_analysis_cache import (
+    CacheKeyRequest,
+    compute_file_cache_keys,
+    open_file_analysis_cache,
+)
 from skylos.scale.safe_spawn import no_cwd_imports_in_children
 
 
@@ -22,6 +28,17 @@ logger = logging.getLogger("Skylos")
 WORKER_CRASH_MESSAGE = "parser crashed on this file; skipped"
 WORKER_TIMEOUT_MESSAGE = "static analysis worker made no progress before its deadline"
 _DEFAULT_WORKER_IDLE_TIMEOUT = 300.0
+DEFAULT_FILE_TIMEOUT_SECONDS = 120.0
+_REAL_PROCESS_POOL_EXECUTOR = ProcessPoolExecutor
+
+
+def _resolve_file_timeout(file_timeout):
+    value = file_timeout if file_timeout is not None else os.getenv("SKYLOS_FILE_TIMEOUT")
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return DEFAULT_FILE_TIMEOUT_SECONDS
+    return seconds if 0 <= seconds <= TIMEOUT_MAX else DEFAULT_FILE_TIMEOUT_SECONDS
 
 
 class WorkerCrash:
@@ -155,7 +172,7 @@ def _run_observed_worker(*args, _activity_index, **kwargs):
         _worker_activity_flags[_activity_index] = 0
 
 
-def _run_pool(files, modmap, changed_files, jobs, worker_fn, proc_kwargs, progress):
+def _run_pool(files, modmap, changed_files, jobs, worker_fn, proc_kwargs, progress, *, file_timeout=None):
     """Run files in a fresh process pool.
 
     Returns (results, broken, timed_out): results maps str(path) -> proc_file output for
@@ -164,15 +181,30 @@ def _run_pool(files, modmap, changed_files, jobs, worker_fn, proc_kwargs, progre
     stopped, in submission order. Those must not be re-run in the parent.
     """
     with no_cwd_imports_in_children():
-        return _run_pool_in_safe_env(
-            files, modmap, changed_files, jobs, worker_fn, proc_kwargs, progress
-        )
+        results = {}
+        broken = []
+        timed_out = False
+        remaining = files
+        while remaining:
+            try:
+                batch, failed, timeout, remaining = _run_pool_in_safe_env(
+                    remaining, modmap, changed_files, jobs, worker_fn, proc_kwargs,
+                    progress, file_timeout=_resolve_file_timeout(file_timeout),
+                )
+            except _WorkersUnavailable as exc:
+                if results or broken:
+                    exc.may_have_run = True
+                raise
+            results.update(batch)
+            broken.extend(failed)
+            timed_out |= timeout
+        return results, broken, timed_out
 
 
-def _pool_activity_options(files, worker_fn, activity_hook):
+def _pool_activity_options(files, worker_fn, activity_hook, file_timeout):
     use_cache = in_python_ast_cache_session()
     initializer = _init_worker_with_ast_cache if use_cache else _ignore_sigint
-    if activity_hook is not None:
+    if activity_hook is not None or (file_timeout and ProcessPoolExecutor is _REAL_PROCESS_POOL_EXECUTOR):
         try:
             from multiprocessing import RawArray
 
@@ -196,19 +228,20 @@ def _create_pool(jobs, options):
 
 
 def _run_pool_in_safe_env(
-    files, modmap, changed_files, jobs, worker_fn, proc_kwargs, progress
+    files, modmap, changed_files, jobs, worker_fn, proc_kwargs, progress, *, file_timeout
 ):
+    untouched = []
     results = {}
     broken = []
     activity_hook = getattr(progress, "parallel_activity", None)
     flags, worker_fn, pool_options = _pool_activity_options(
-        files, worker_fn, activity_hook
+        files, worker_fn, activity_hook, file_timeout
     )
     ex = _create_pool(jobs, pool_options)
     stopped = False
     timed_out = False
     try:
-        if flags is not None:
+        if flags is not None and activity_hook is not None:
             activity_hook(lambda: _active_paths(flags, files))
         _drain_pool(
             ex,
@@ -221,6 +254,7 @@ def _run_pool_in_safe_env(
             results,
             broken,
             flags,
+            jobs=jobs, file_timeout=file_timeout, untouched=untouched,
         )
     except _PoolTimeout as exc:
         stopped = timed_out = True
@@ -234,7 +268,7 @@ def _run_pool_in_safe_env(
         raise
     finally:
         try:
-            if flags is not None:
+            if flags is not None and activity_hook is not None:
                 # A native crash bypasses the worker's finally. Retire this
                 # snapshot before retrying any of its files in another pool.
                 flags = None
@@ -245,7 +279,7 @@ def _run_pool_in_safe_env(
 
     order = {id(f): i for i, f in enumerate(files)}
     broken.sort(key=lambda f: order.get(id(f), 0))
-    return results, broken, timed_out
+    return results, broken, timed_out, untouched
 
 
 def _ignore_sigint():
@@ -278,6 +312,13 @@ def _abort_pool(ex, *, kill=False):
             process.join(timeout=2)
         except Exception:
             logger.debug("could not join a static worker", exc_info=True)
+    for process in processes:
+        try:
+            if hasattr(process, "is_alive") and process.is_alive():
+                process.kill()
+                process.join(timeout=1)
+        except Exception:
+            logger.debug("could not kill a hung static worker", exc_info=True)
 
 
 def _csharp_route_facts(files, project_root, enable_danger):
@@ -321,12 +362,46 @@ def _submission_options(file, index, proc_kwargs, activity_flags):
     return options
 
 
+def _wait_for_worker(done, pending, indexes, flags, active, timeout):
+    idle = _worker_idle_timeout()
+    if not timeout:
+        try:
+            return done.get(timeout=idle)
+        except Empty as exc:
+            raise _PoolTimeout(list(pending.values())) from exc
+    started = time.monotonic()
+    poll = min(1.0, max(0.05, timeout / 4))
+    while True:
+        try:
+            wait_for = poll if idle is None else min(poll, idle)
+            return done.get(timeout=wait_for)
+        except Empty:
+            now = time.monotonic()
+        if idle is not None and now - started >= idle:
+            raise _PoolTimeout(list(pending.values()))
+        if flags is None:
+            if now - started >= timeout:
+                raise _PoolTimeout(list(pending.values()))
+            continue
+        for future, index in indexes.items():
+            if not flags[index]:
+                active.pop(index, None)
+            elif now - active.setdefault(index, now) >= timeout and not future.done():
+                raise _PoolTimeout(list(pending.values()))
+
+
 def _drain_pool(
     ex, files, modmap, changed_files, worker_fn, proc_kwargs, progress, results, broken,
-    activity_flags=None,
+    activity_flags, *, jobs, file_timeout, untouched,
 ):
-    fut_to_file = {}
-    for index, f in enumerate(files):
+    pending = {}
+    indexes = {}
+    done = SimpleQueue()
+    active = {}
+    limit = max(32, jobs * 4)
+    real_pool = ProcessPoolExecutor is _REAL_PROCESS_POOL_EXECUTOR
+
+    def submit(index, f):
         full_scan = changed_files is None or str(f) in changed_files
         try:
             fut = ex.submit(
@@ -346,21 +421,26 @@ def _drain_pool(
             )
         except BrokenProcessPool:
             broken.append(f)
-            continue
+            return False
         except _REFUSALS as exc:
-            # submit() queues the file before it starts a process, so a worker
-            # that already runs can still take this file.
+            # A failed submit can already have placed the file on the worker queue.
             raise _WorkersUnavailable(exc, may_have_run=index > 0) from exc
-        fut_to_file[fut] = f
+        pending[fut] = f
+        if real_pool:
+            indexes[fut] = index
+            fut.add_done_callback(done.put)
+        return True
 
-    for fut in _completed_futures(fut_to_file):
-        f = fut_to_file[fut]
+    def collect(fut):
+        f = pending.pop(fut)
+        if real_pool:
+            active.pop(indexes.pop(fut), None)
         file_str = str(f)
         try:
             file_str, out = fut.result()
         except BrokenProcessPool:
             broken.append(f)
-            continue
+            return False
         except Exception:
             logger.warning(
                 "Parallel static worker failed for %s; retrying in parent process",
@@ -371,6 +451,30 @@ def _drain_pool(
                 out = _retry_in_parent(f, modmap, changed_files, proc_kwargs)
         results[file_str] = out
         progress(f)
+        return True
+
+    next_index = 0
+    try:
+        while next_index < len(files) or pending:
+            while next_index < len(files) and len(pending) < limit:
+                index = next_index
+                next_index += 1
+                if not submit(index, files[index]):
+                    break
+            if not broken:
+                if real_pool:
+                    future = _wait_for_worker(
+                        done, pending, indexes, activity_flags, active, file_timeout
+                    )
+                    collect(future)
+                else:
+                    for future in _completed_futures(pending):
+                        collect(future)
+            if broken:
+                broken.extend(pending.values())
+                break
+    finally:
+        untouched.extend(files[next_index:])
 
 
 def _retry_in_parent(f, modmap, changed_files, proc_kwargs):
@@ -411,14 +515,30 @@ def _worker(
     include_source_lines=True,
 ):
     import multiprocessing
+    import sys
 
-    from skylos.analyzer import proc_file
     from skylos.analysis.implicit_refs import pattern_tracker
 
     if multiprocessing.parent_process() is not None:
         # The parent merges the tracker returned with each file (see
         # ImplicitRefTracker.merge); reset so it holds only this file's refs.
         pattern_tracker.reset_for_worker_file()
+    if multiprocessing.parent_process() is not None and "skylos.analyzer" not in sys.modules:
+        from functools import partial
+        from skylos.analysis.file_worker import process_file
+        from skylos.visitors.base import Visitor
+        from skylos.visitors.framework_aware import FrameworkAwareVisitor
+        from skylos.visitors.test_aware import TestAwareVisitor
+
+        proc_file = partial(
+            process_file,
+            visitor_class=Visitor,
+            test_aware_visitor_class=TestAwareVisitor,
+            framework_aware_visitor_class=FrameworkAwareVisitor,
+        )
+    else:
+        from skylos.analyzer import proc_file
+
     out = proc_file(
         file_path,
         mod,
@@ -459,6 +579,7 @@ def run_proc_file_parallel(
     enable_dead_code=True,
     *,
     include_source_lines=True,
+    file_timeout=None,
 ):
     if os.getenv("PYTEST_CURRENT_TEST") and _worker_fn is None:
         jobs = 1
@@ -482,34 +603,85 @@ def run_proc_file_parallel(
         "enable_dead_code": enable_dead_code,
         "include_source_lines": include_source_lines,
     }
-    if jobs <= 1:
-        return _run_in_one_process(files, modmap, progress_callback, options)
-
-    if any(str(f).endswith(".go") for f in files):
+    if jobs > 1 and any(str(f).endswith(".go") for f in files):
         return _run_mixed_files_with_serial_go(
-            files,
-            modmap,
-            jobs=jobs,
-            progress_callback=progress_callback,
-            custom_rules_data=custom_rules_data,
-            _worker_fn=_worker_fn,
-            **options,
+            files, modmap, jobs=jobs, progress_callback=progress_callback,
+            custom_rules_data=custom_rules_data, _worker_fn=_worker_fn,
+            file_timeout=file_timeout, **options,
         )
 
-    proc_kwargs = {
-        "extra_visitors": extra_visitors,
-        "collect_clone_fragments": collect_clone_fragments,
-        "clone_cfg": clone_cfg,
-        "collect_architecture_metrics": collect_architecture_metrics,
-        "enable_quality_rules": enable_quality_rules,
-        "enable_danger_rules": enable_danger_rules,
-        "enable_dead_code": enable_dead_code,
-        "include_source_lines": include_source_lines,
-        "config_file": config_file,
-        "project_root": project_root,
-        "credential_source_locations": credential_source_locations,
-        "csharp_routes": _csharp_route_facts(files, project_root, enable_danger_rules),
-    }
+    routes = _csharp_route_facts(files, project_root, enable_danger_rules)
+    options["csharp_routes"] = routes
+    cache = None
+    if enable_dead_code:
+        cache = open_file_analysis_cache(
+            project_root=project_root, files=files, extra_visitors=extra_visitors,
+            custom_rules_data=custom_rules_data, worker_fn=_worker_fn,
+        )
+
+    def scan(batch, callback):
+        if jobs <= 1:
+            return _run_in_one_process(batch, modmap, callback, options)
+        return _run_parallel_batch(
+            batch, modmap, callback, min(len(batch), jobs), _worker_fn, options,
+            file_timeout,
+        )
+
+    if cache is None:
+        return scan(files, progress_callback)
+    try:
+        request = CacheKeyRequest(
+            changed_files=changed_files,
+            collect_clone_fragments=collect_clone_fragments,
+            clone_cfg=clone_cfg,
+            collect_architecture_metrics=collect_architecture_metrics,
+            enable_quality_rules=enable_quality_rules,
+            enable_danger_rules=enable_danger_rules,
+            config_file=config_file,
+            project_root=project_root,
+            credential_source_locations=credential_source_locations,
+            csharp_routes=routes,
+            include_source_lines=include_source_lines,
+        )
+        keys = compute_file_cache_keys(files, modmap, request)
+        hits = cache.get_many(list(keys.values()))
+        results = {}
+        missing = []
+        for file in files:
+            path = str(file)
+            key = keys.get(path)
+            if key is not None and key in hits:
+                results[path] = hits[key]
+                if progress_callback:
+                    progress_callback(len(results), len(files), file)
+            else:
+                missing.append(file)
+        if missing:
+            completed = len(results)
+
+            def miss_progress(index, _total, file):
+                if progress_callback:
+                    progress_callback(completed + index, len(files), file)
+
+            forward_activity(progress_callback, miss_progress)
+            options["isolate_pattern_tracker"] = True
+            outputs = scan(missing, miss_progress)
+            entries = []
+            for file, out in zip(missing, outputs):
+                path = str(file)
+                results[path] = out
+                if path in keys:
+                    entries.append((keys[path], path, out))
+            cache.put_many(entries)
+        return [results.get(str(file)) for file in files]
+    finally:
+        cache.close()
+
+
+def _run_parallel_batch(files, modmap, progress_callback, jobs, _worker_fn, options, file_timeout):
+    proc_kwargs = dict(options)
+    changed_files = proc_kwargs.pop("changed_files")
+    proc_kwargs.pop("isolate_pattern_tracker", None)
     worker_fn = _worker_fn or _worker
     total = len(files)
     done = 0
@@ -525,14 +697,14 @@ def run_proc_file_parallel(
     def _retry_pool(retried, workers):
         try:
             return _run_pool(
-                retried, modmap, changed_files, workers, worker_fn, proc_kwargs, _progress
+                retried, modmap, changed_files, workers, worker_fn, proc_kwargs, _progress, file_timeout=file_timeout
             )
         except _WorkersUnavailable:
             return {}, list(retried), False
 
     try:
         results, suspects, _timed_out = _run_pool(
-            files, modmap, changed_files, jobs, worker_fn, proc_kwargs, _progress
+            files, modmap, changed_files, jobs, worker_fn, proc_kwargs, _progress, file_timeout=file_timeout
         )
     except _WorkersUnavailable as exc:
         if not exc.may_have_run:
@@ -597,6 +769,7 @@ def _run_mixed_files_with_serial_go(
     enable_dead_code=True,
     *,
     include_source_lines=True,
+    file_timeout=None,
 ):
     go_files = []
     other_files = []
@@ -634,6 +807,7 @@ def _run_mixed_files_with_serial_go(
             config_file=config_file,
             project_root=project_root,
             _worker_fn=_worker_fn,
+            file_timeout=file_timeout,
             credential_source_locations=credential_source_locations,
             enable_dead_code=enable_dead_code,
             include_source_lines=include_source_lines,
@@ -682,9 +856,12 @@ def _run_proc_files_serial(
     enable_dead_code=True,
     *,
     include_source_lines=True,
+    isolate_pattern_tracker=False,
+    csharp_routes=None,
 ):
     outs = []
-    csharp_routes = _csharp_route_facts(files, project_root, enable_danger_rules)
+    if csharp_routes is None:
+        csharp_routes = _csharp_route_facts(files, project_root, enable_danger_rules)
     total = len(files)
     admitted_go_files = tuple(
         str(Path(file).absolute()) for file in files if str(file).endswith(".go")
@@ -701,23 +878,40 @@ def _run_proc_files_serial(
                 str(Path(project_root).absolute()),
                 admitted_go_files,
             )
-        with active_file(progress_callback, f):
-            out = proc_file(
-                f,
-                modmap[f],
-                extra_visitors=extra_visitors,
-                full_scan=full_scan,
-                collect_clone_fragments=collect_clone_fragments,
-                clone_cfg=clone_cfg,
-                collect_architecture_metrics=collect_architecture_metrics,
-                enable_quality_rules=enable_quality_rules,
-                enable_danger_rules=enable_danger_rules,
-                enable_dead_code=enable_dead_code,
-                include_source_lines=include_source_lines,
-                config_file=config_file,
-                project_root=project_root,
-                **file_options,
-            )
+        if isolate_pattern_tracker:
+            from skylos.analysis.implicit_refs import ImplicitRefTracker, pattern_tracker
+
+            saved_state = dict(pattern_tracker.__dict__)
+            pattern_tracker.reset_for_worker_file()
+        try:
+            with active_file(progress_callback, f):
+                out = proc_file(
+                    f,
+                    modmap[f],
+                    extra_visitors=extra_visitors,
+                    full_scan=full_scan,
+                    collect_clone_fragments=collect_clone_fragments,
+                    clone_cfg=clone_cfg,
+                    collect_architecture_metrics=collect_architecture_metrics,
+                    enable_quality_rules=enable_quality_rules,
+                    enable_danger_rules=enable_danger_rules,
+                    enable_dead_code=enable_dead_code,
+                    include_source_lines=include_source_lines,
+                    config_file=config_file,
+                    project_root=project_root,
+                    **file_options,
+                )
+            if isolate_pattern_tracker:
+                per_file = ImplicitRefTracker()
+                per_file.__dict__.update(pattern_tracker.__dict__)
+        finally:
+            if isolate_pattern_tracker:
+                pattern_tracker.__dict__.clear()
+                pattern_tracker.__dict__.update(saved_state)
+        if isolate_pattern_tracker:
+            pattern_tracker.merge(per_file)
+            if isinstance(out, tuple) and len(out) > 9 and out[9] is pattern_tracker:
+                out = (*out[:9], per_file, *out[10:])
         outs.append(out)
         if progress_callback:
             progress_callback(i, total, f)

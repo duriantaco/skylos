@@ -100,6 +100,13 @@ def discover_go_modules(scan_root):
         return [scan_root]
 
     stack = [scan_root]
+    visited_dirs = set()
+    try:
+        root_stat = scan_root.stat()
+        visited_dirs.add((root_stat.st_dev, root_stat.st_ino))
+    except OSError:
+        pass
+
     while stack:
         cur = stack.pop()
 
@@ -116,8 +123,19 @@ def discover_go_modules(scan_root):
 
         try:
             for child in cur.iterdir():
-                if child.is_dir():
-                    stack.append(child)
+                if child.is_symlink():
+                    continue
+                if not child.is_dir():
+                    continue
+                try:
+                    st = child.stat()
+                except OSError:
+                    continue
+                key = (st.st_dev, st.st_ino)
+                if key in visited_dirs:
+                    continue
+                visited_dirs.add(key)
+                stack.append(child)
         except Exception:
             continue
 

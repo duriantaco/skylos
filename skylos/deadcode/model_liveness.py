@@ -18,7 +18,9 @@ from skylos.deadcode._reachability_bindings import (
     bound_names,
     import_bindings,
 )
+from skylos.deadcode._registration_common import _child_stmt_blocks
 from skylos.deadcode.framework_liveness import _module_name
+from skylos.deadcode.python_ast import parsed_source
 from skylos.deadcode.python_import_roots import ModuleAliases
 from skylos.deadcode.python_proofs import qualified_name
 
@@ -200,6 +202,17 @@ def _annotation_heads(annotation, bindings):
     return tuple(heads)
 
 
+def _has_nested_class(statements: list[ast.stmt]) -> bool:
+    stack = list(statements)
+    while stack:
+        stmt = stack.pop()
+        if isinstance(stmt, ast.ClassDef):
+            return True
+        for block in _child_stmt_blocks(stmt):
+            stack.extend(block)
+    return False
+
+
 class _ModelBindings:
     def __init__(self, root, parsed_files):
         self.modules = {
@@ -264,12 +277,13 @@ class _ModelBindings:
                             ),
                         )
                     )
-                local = (bindings if enclosing is None else enclosing).copy()
-                local.update(dict.fromkeys(bound_names(node.body).counts))
-                local.update(
-                    dict.fromkeys(arg.arg for arg in argument_nodes(node.args))
-                )
-                self._scan_scope(node.body, local, info)
+                if _has_nested_class(node.body):
+                    local = (bindings if enclosing is None else enclosing).copy()
+                    local.update(dict.fromkeys(bound_names(node.body).counts))
+                    local.update(
+                        dict.fromkeys(arg.arg for arg in argument_nodes(node.args))
+                    )
+                    self._scan_scope(node.body, local, info)
                 bindings[node.name] = None
             elif isinstance(node, (ast.Assign, ast.AnnAssign)):
                 self._assignment(node, bindings, info.path, members)
@@ -421,6 +435,11 @@ def _sqlalchemy_member(member, expand):
 
 def _imports_model_framework(parsed_files):
     for parsed in parsed_files:
+        source = parsed_source(parsed)
+        if source is not None and not (
+            "pydantic" in source or "sqlmodel" in source or "sqlalchemy" in source
+        ):
+            continue
         for node in ast.walk(parsed.tree):
             if isinstance(node, ast.Import):
                 if any(

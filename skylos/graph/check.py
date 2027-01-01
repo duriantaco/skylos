@@ -71,6 +71,11 @@ class CheckRunner:
         process = self.process
         if process is not None and process.poll() is None:
             process.terminate()
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                if process.poll() is None:
+                    process.kill()
 
     def _finish(self, state: str, message: str, code: int | None) -> None:
         with self.lock:

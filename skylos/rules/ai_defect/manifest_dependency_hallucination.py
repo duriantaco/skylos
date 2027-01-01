@@ -204,18 +204,33 @@ def scan_manifest_dependency_hallucinations(
     checker = _status_checker(status_checker)
     cache_changed = False
 
+    import time
+
     unique_dependencies = _unique_dependencies(dependencies)
+    use_network_budget = status_checker is None
+    deadline = time.monotonic() + 30.0
+    consecutive_network_failures = 0
     for dependency in unique_dependencies:
         status = dependency.get("dependency_truth_state")
         if status is None:
             status = _cached_dependency_status(dependency, cache)
         if status is None:
-            status = checker(
-                str(dependency["ecosystem"]),
-                str(dependency["name"]),
-                str(dependency["version"]),
-                cache,
-            )
+            if use_network_budget and (
+                consecutive_network_failures >= 3 or time.monotonic() >= deadline
+            ):
+                status = "unknown"
+            else:
+                status = checker(
+                    str(dependency["ecosystem"]),
+                    str(dependency["name"]),
+                    str(dependency["version"]),
+                    cache,
+                )
+                if use_network_budget:
+                    if status == "unknown":
+                        consecutive_network_failures += 1
+                    else:
+                        consecutive_network_failures = 0
         status = _status_for_dependency_spec(dependency, status)
         if _record_dependency_status(dependency, cache, status):
             cache_changed = True

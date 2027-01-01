@@ -52,6 +52,8 @@ def dead_code_evidence(
     pyproject_entrypoint_qnames,
     threshold=None,
     search=None,
+    *,
+    qualified_names=None,
 ):
     evidence_root = _evidence_root(analyzer, path)
 
@@ -82,6 +84,7 @@ def dead_code_evidence(
         evidence_root,
         definitions=analyzer.defs,
         threshold=threshold,
+        qualified_names=qualified_names,
     )
 
 
@@ -92,16 +95,16 @@ def _evidence_by_name(dead_code_evidence_payload):
     return by_name
 
 
-def _evidence_for_definition(evidence_by_name, definition):
+def _evidence_for_definition(evidence_by_name, definition, _norm_cache=None):
     candidates = evidence_by_name.get(getattr(definition, "name", ""), [])
     if not candidates:
         return None
 
-    definition_file = _normalized_file(getattr(definition, "filename", ""))
+    definition_file = _normalized_file(getattr(definition, "filename", ""), _norm_cache)
     file_matches = [
         entry
         for entry in candidates
-        if _files_identify_same_source(entry.get("file"), definition_file)
+        if _files_identify_same_source(entry.get("file"), definition_file, _norm_cache)
     ]
     definition_line = getattr(definition, "line", 0) or 0
     definition_kind = str(getattr(definition, "type", ""))
@@ -130,23 +133,33 @@ def _evidence_for_definition(evidence_by_name, definition):
     return None
 
 
-def _normalized_file(value):
-    return Path(str(value or "")).as_posix().removeprefix("./")
+def _normalized_file(value, cache=None):
+    raw = str(value or "")
+    if cache is not None:
+        cached = cache.get(raw)
+        if cached is not None:
+            return cached
+    normalized = Path(raw).as_posix().removeprefix("./")
+    if cache is not None:
+        cache[raw] = normalized
+    return normalized
 
 
-def _files_identify_same_source(entry_file, definition_file):
-    entry_path = _normalized_file(entry_file)
+def _files_identify_same_source(entry_file, definition_file, cache=None):
+    entry_path = _normalized_file(entry_file, cache)
     if not entry_path or not definition_file:
         return False
     if entry_path == definition_file:
         return True
-    if not Path(entry_path).is_absolute():
+    if not entry_path.startswith("/") and not (
+        len(entry_path) >= 2 and entry_path[1] == ":"
+    ):
         return definition_file.endswith(f"/{entry_path}")
     return False
 
 
-def _attach_evidence(target: dict, definition, evidence_by_name) -> None:
-    entry = _evidence_for_definition(evidence_by_name, definition)
+def _attach_evidence(target: dict, definition, evidence_by_name, _norm_cache=None) -> None:
+    entry = _evidence_for_definition(evidence_by_name, definition, _norm_cache)
     if not entry:
         return
     _attach_evidence_entry(target, entry)
@@ -173,11 +186,11 @@ def _attach_evidence_entry(target: dict, entry) -> None:
         target["dead_code_reason_tags"] = list(decision.get("reason_tags") or [])
 
 
-def _candidate_disposition(definition, thr, evidence_by_name):
+def _candidate_disposition(definition, thr, evidence_by_name, _norm_cache=None):
     if not _is_dead_definition(definition, thr):
         return None
 
-    entry = _evidence_for_definition(evidence_by_name, definition)
+    entry = _evidence_for_definition(evidence_by_name, definition, _norm_cache)
     if not isinstance(entry, dict):
         return "reported"
 
@@ -203,23 +216,37 @@ def _is_dead_definition(definition, thr):
     return definition.confidence >= thr
 
 
-def _class_key_by_name_file(analyzer):
+def _resolve_file_cached(raw_path, cache):
+    raw = str(raw_path)
+    cached = cache.get(raw)
+    if cached is None:
+        cached = str(Path(raw).resolve())
+        cache[raw] = cached
+    return cached
+
+
+def _class_key_by_name_file(analyzer, resolve_cache=None):
     by_name_file = {}
+    cache = resolve_cache if resolve_cache is not None else {}
     for key, definition in analyzer.defs.items():
         if definition.type not in ("class", "type"):
             continue
-        filename = str(Path(definition.filename).resolve())
+        filename = _resolve_file_cached(definition.filename, cache)
         by_name_file[(definition.name, filename)] = key
     return by_name_file
 
 
-def _method_owner_key(definition, class_keys):
+def _method_owner_key(definition, class_keys, resolve_cache=None):
     if definition.type != "method":
         return None
     if "." not in definition.name:
         return None
     owner = definition.name.rsplit(".", 1)[0]
-    filename = str(Path(definition.filename).resolve())
+    filename = (
+        _resolve_file_cached(definition.filename, resolve_cache)
+        if resolve_cache is not None
+        else str(Path(definition.filename).resolve())
+    )
     return class_keys.get((owner, filename))
 
 
@@ -240,10 +267,14 @@ def dead_code_candidate_decisions(
     review_config=None,
     include_review_proofs=False,
     search=None,
+    evidence_by_name=None,
 ):
     from skylos.deadcode.review_proof import prepare_dead_code_review_proofs
 
-    evidence_by_name = _evidence_by_name(dead_code_evidence_payload)
+    if evidence_by_name is None:
+        evidence_by_name = _evidence_by_name(dead_code_evidence_payload)
+    norm_cache: dict[str, str] = {}
+    resolve_cache: dict[str, str] = {}
     review_proof_context = (
         prepare_dead_code_review_proofs(analyzer) if include_review_proofs else None
     )
@@ -257,6 +288,7 @@ def dead_code_candidate_decisions(
             definition,
             thr,
             evidence_by_name,
+            norm_cache,
         )
 
     reported = []
@@ -267,16 +299,17 @@ def dead_code_candidate_decisions(
         for key, definition in analyzer.defs.items()
         if definition.type in ("class", "type") and dispositions.get(key) == "reported"
     }
-    class_keys = _class_key_by_name_file(analyzer)
+    class_keys = _class_key_by_name_file(analyzer, resolve_cache) if reported_classes else {}
     reachability = getattr(analyzer, "_python_reachability_report", None)
     data_sites = getattr(reachability, "literal_data_sites", None) or {}
     for key, definition in analyzer.defs.items():
         disposition = dispositions.get(key)
         if disposition is None:
             continue
-        owner_key = _method_owner_key(definition, class_keys)
-        if disposition == "reported" and owner_key in reported_classes:
-            continue
+        if disposition == "reported" and reported_classes:
+            owner_key = _method_owner_key(definition, class_keys, resolve_cache)
+            if owner_key in reported_classes:
+                continue
         item = definition.to_dict()
         if disposition == "reported":
             if key in data_sites:
@@ -287,7 +320,9 @@ def dead_code_candidate_decisions(
             review_file_configs = getattr(analyzer, "_review_file_configs", None)
             if isinstance(review_file_configs, dict):
                 try:
-                    definition_path = str(Path(definition.filename).resolve())
+                    definition_path = _resolve_file_cached(
+                        definition.filename, resolve_cache
+                    )
                 except (OSError, RuntimeError, ValueError):
                     item["_analysis_worker_config"] = "invalid"
                 else:
@@ -295,7 +330,7 @@ def dead_code_candidate_decisions(
                         definition_path,
                         "invalid",
                     )
-        _attach_evidence(item, definition, evidence_by_name)
+        _attach_evidence(item, definition, evidence_by_name, norm_cache)
         if disposition == "reported":
             _attach_reported_candidate_evidence(item, definition, thr, search)
         item["dead_code_disposition"] = disposition
@@ -306,7 +341,7 @@ def dead_code_candidate_decisions(
                 analyzer,
                 key,
                 definition,
-                _evidence_for_definition(evidence_by_name, definition),
+                _evidence_for_definition(evidence_by_name, definition, norm_cache),
                 threshold=thr,
                 context=review_proof_context,
                 review_config=review_config,
@@ -332,7 +367,7 @@ def _definition_loc(definition):
     return max(1, end - start + 1)
 
 
-def _context_entry(definition, thr, evidence_by_name):
+def _context_entry(definition, thr, evidence_by_name, _norm_cache=None):
     entry = {
         "name": definition.name,
         "file": str(definition.filename),
@@ -344,22 +379,39 @@ def _context_entry(definition, thr, evidence_by_name):
         "called_by": _sorted_values(definition.called_by),
         "dead": _is_dead_definition(definition, thr),
     }
-    _attach_evidence(entry, definition, evidence_by_name)
+    _attach_evidence(entry, definition, evidence_by_name, _norm_cache)
     return entry
 
 
-def definition_context(analyzer, thr, dead_code_evidence_payload):
-    evidence_by_name = _evidence_by_name(dead_code_evidence_payload)
+_JS_TS_MODULE_VALUE_SUFFIXES = (
+    ".js",
+    ".jsx",
+    ".ts",
+    ".tsx",
+    ".mjs",
+    ".cjs",
+    ".mts",
+    ".cts",
+)
+
+
+def definition_context(
+    analyzer, thr, dead_code_evidence_payload, *, evidence_by_name=None
+):
+    if evidence_by_name is None:
+        evidence_by_name = _evidence_by_name(dead_code_evidence_payload)
+    norm_cache: dict[str, str] = {}
     context = {}
     for name, definition in analyzer.defs.items():
-        module_value = definition.type in {"variable", "constant"} and Path(
-            definition.filename
-        ).suffix.lower() in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"}
-        if definition.type not in ("class", "function", "method") and not module_value:
-            continue
+        dtype = definition.type
+        if dtype not in ("class", "function", "method"):
+            if dtype not in ("variable", "constant") or not str(
+                definition.filename
+            ).lower().endswith(_JS_TS_MODULE_VALUE_SUFFIXES):
+                continue
         if name.startswith("_"):
             continue
-        context[name] = _context_entry(definition, thr, evidence_by_name)
+        context[name] = _context_entry(definition, thr, evidence_by_name, norm_cache)
     return context
 
 

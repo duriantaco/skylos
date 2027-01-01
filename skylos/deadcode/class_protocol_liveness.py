@@ -16,7 +16,7 @@ import ast
 from pathlib import Path
 from typing import Any, Sequence
 
-from skylos.deadcode.python_ast import ParsedPythonFile
+from skylos.deadcode.python_ast import ParsedPythonFile, parsed_source
 from skylos.deadcode._reachability_bindings import argument_nodes, bound_names
 
 _MAX_BASE_DEPTH = 16
@@ -169,10 +169,58 @@ def _source_bases(node: ast.ClassDef, origins: dict[str, set[str]]) -> set[str]:
     return found
 
 
+_PROTOCOL_IMPORT_ROOTS = frozenset({"twisted", "setuptools", "distutils"})
+
+
+def _child_stmt_blocks(stmt: ast.AST) -> list[list[ast.stmt]]:
+    blocks: list[list[ast.stmt]] = []
+    for attr in ("finalbody", "orelse", "body"):
+        sub = getattr(stmt, attr, None)
+        if sub:
+            blocks.append(sub)
+    for container_attr in ("handlers", "cases"):
+        items = getattr(stmt, container_attr, None)
+        if items:
+            blocks.extend(item.body for item in reversed(items) if item.body)
+    return blocks
+
+
+def _iter_all_statements(tree: ast.AST):
+    stack = list(reversed(getattr(tree, "body", ())))
+    while stack:
+        stmt = stack.pop()
+        yield stmt
+        for block in _child_stmt_blocks(stmt):
+            stack.extend(reversed(block))
+
+
+def _imports_protocol_provider(tree: ast.AST) -> bool:
+    for stmt in _iter_all_statements(tree):
+        if isinstance(stmt, ast.ImportFrom) and stmt.module and not stmt.level:
+            if stmt.module.split(".", 1)[0] in _PROTOCOL_IMPORT_ROOTS:
+                return True
+        elif isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                if alias.name.split(".", 1)[0] in _PROTOCOL_IMPORT_ROOTS:
+                    return True
+    return False
+
+
 def find_class_protocol_members(
     definitions: dict[str, Any],
     parsed_files: Sequence[ParsedPythonFile],
 ) -> list[Any]:
+    parsed_list = list(parsed_files)
+    parsed_with_src = [(parsed, parsed_source(parsed)) for parsed in parsed_list]
+    if not any(
+        _imports_protocol_provider(parsed.tree)
+        for parsed, source in parsed_with_src
+        if source is None
+        or "twisted" in source
+        or "setuptools" in source
+        or "distutils" in source
+    ):
+        return []
     classes: dict[str, set[str]] = {}
     by_line: dict[tuple[str, int], list[Any]] = {}
     resolved: dict[str, str] = {}
@@ -184,17 +232,23 @@ def find_class_protocol_members(
         by_line.setdefault(key, []).append(defn)
 
     source_bases = []
-    for parsed in parsed_files:
+    for parsed, source in parsed_with_src:
+        if source is not None and "class" not in source:
+            continue
         file_key = _resolved(parsed.path, resolved)
         class_names = {}
-        for node in ast.walk(parsed.tree):
+        has_class = False
+        for node in _iter_all_statements(parsed.tree):
             if isinstance(node, ast.ClassDef):
+                has_class = True
                 names = {
                     defn.name
                     for defn in by_line.get((file_key, node.lineno), ())
                     if defn.type == "class" and defn.simple_name == node.name
                 }
                 class_names[node.lineno, node.name] = names
+        if not has_class:
+            continue
         for node, bases in _scoped_class_bases(parsed.tree, class_names):
             source_bases.append((file_key, node, bases))
             for name in class_names.get((node.lineno, node.name), ()):

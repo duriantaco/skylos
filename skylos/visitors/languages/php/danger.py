@@ -2915,27 +2915,55 @@ def _dedupe_findings(findings: list[dict]) -> list[dict]:
     return deduped
 
 
-_BLADE_RAW_ECHO = re.compile(r"\{!!(.*?)!!\}", re.S)
-_BLADE_COMMENT = re.compile(r"\{\{--.*?--\}\}", re.S)
 _BLADE_MESSAGE = (
     "XSS: Blade {!! !!} prints request data without escaping; use {{ }} "
     "or escape it with e() first."
 )
 
 
+def _strip_blade_comments(template: str) -> str:
+    if "{{--" not in template or "--}}" not in template:
+        return template
+    out = []
+    pos = 0
+    while True:
+        start = template.find("{{--", pos)
+        if start == -1:
+            out.append(template[pos:])
+            break
+        end = template.find("--}}", start + 4)
+        if end == -1:
+            out.append(template[pos:])
+            break
+        out.append(template[pos:start])
+        out.append("\n" * template.count("\n", start, end + 4))
+        pos = end + 4
+    return "".join(out)
+
+
 def blade_raw_echo_source(source: bytes) -> bytes | None:
     """PHP with one `echo (...)` per Blade raw echo, each on its template line."""
-    template = source.decode("utf-8", "replace")
-    template = _BLADE_COMMENT.sub(
-        lambda match: "\n" * match.group(0).count("\n"), template
-    )
+    template = _strip_blade_comments(source.decode("utf-8", "replace"))
+    if "{!!" not in template or "!!}" not in template:
+        return None
     rows = [""] * (template.count("\n") + 1)
     found = False
-    for match in _BLADE_RAW_ECHO.finditer(template):
-        expression = " ".join(match.group(1).split())
+    pos = 0
+    line = 0
+    last_counted = 0
+    while True:
+        start = template.find("{!!", pos)
+        if start == -1:
+            break
+        end = template.find("!!}", start + 3)
+        if end == -1:
+            break
+        pos = end + 3
+        expression = " ".join(template[start + 3 : end].split())
         if not expression:
             continue
-        line = template.count("\n", 0, match.start())
+        line += template.count("\n", last_counted, start)
+        last_counted = start
         rows[line] += f"echo ({expression}); "
         found = True
     if not found:

@@ -9,9 +9,10 @@ from __future__ import annotations
 import ast
 from collections import defaultdict
 
-from skylos.analysis.ast_cache import MODE_STRICT, load_python_source, run_memo
+from skylos.analysis.ast_cache import run_memo
 from skylos.deadcode._reachability_bindings import bound_names
 from skylos.deadcode.plugin_registry import _reachable_live_functions
+from skylos.deadcode.python_ast import parsed_source
 
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 _ROOTS = {
@@ -180,7 +181,7 @@ def _has_class_candidate(tree):
 def _module_parts(parsed, definitions):
     candidates = []
     for source in parsed:
-        text = load_python_source(source.path, MODE_STRICT) or ""
+        text = parsed_source(source) or ""
         if "globals" in text and _has_global_candidate(source.tree):
             candidates.append(source)
         elif "getattr" in text and _has_class_candidate(source.tree):
@@ -654,10 +655,23 @@ def _global_edges(modules, parsed, by_location, reachable, mutations):
     return edges
 
 
+def _has_eligible_dispatch_module(modules) -> bool:
+    for source, _here, _parents, module_counts, classes in modules:
+        if _unsafe_module(source.tree):
+            continue
+        if not module_counts["globals"] and _has_global_candidate(source.tree):
+            return True
+        if not module_counts["getattr"] and any(
+            _safe_class(cls, classes, module_counts) for cls in classes.values()
+        ):
+            return True
+    return False
+
+
 def finite_dispatch_edges(definitions, parsed):
     def collect():
         modules, by_location = _module_parts(parsed, definitions)
-        if not modules:
+        if not modules or not _has_eligible_dispatch_module(modules):
             return []
         mutations = set()
         inspected = 0

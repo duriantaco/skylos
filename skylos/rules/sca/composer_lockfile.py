@@ -35,7 +35,7 @@ _NAME = re.compile(
 )
 _VERSION = re.compile(
     r"[0-9]+(?:\.[0-9]+){0,3}"
-    r"(?:[-_.]?(?:alpha|beta|rc|a|b|p|pl|patch)(?:[.-]?[0-9]+)*)?"
+    r"(?:[-_.]?(?:alpha|beta|rc|a|b|p|pl|patch)(?:[.-]?[0-9]+(?:[.-][0-9]+)*)?)?"
     r"(?:\+[0-9A-Za-z.-]+)?\Z",
     re.IGNORECASE,
 )

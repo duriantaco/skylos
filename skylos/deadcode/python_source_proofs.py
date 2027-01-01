@@ -12,6 +12,13 @@ from collections import defaultdict
 from pathlib import Path
 
 _JS_EXTENSIONS = (".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs")
+_AST_TOKEN_TYPES = (
+    ast.expr_context,
+    ast.operator,
+    ast.unaryop,
+    ast.cmpop,
+    ast.boolop,
+)
 
 
 class _ScopeBindings(dict):
@@ -64,7 +71,14 @@ def _scope_nodes(scope: ast.AST, *, only=None):
             if branch is not None:
                 pending.extend(branch)
                 continue
-        pending.extend(ast.iter_child_nodes(node))
+        for field_name in node._fields:
+            value = getattr(node, field_name, None)
+            if isinstance(value, list):
+                for item in value:
+                    if isinstance(item, ast.AST) and not (skip_leaves and isinstance(item, _AST_TOKEN_TYPES)):
+                        pending.append(item)
+            elif isinstance(value, ast.AST) and not (skip_leaves and isinstance(value, _AST_TOKEN_TYPES)):
+                pending.append(value)
 
 
 class _PythonReferenceProof:

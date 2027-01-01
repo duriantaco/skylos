@@ -62,19 +62,28 @@ class HeadGraph:
                 self.owner[name] = (path, owner)
 
     def text(self, path: str) -> str:
-        if path not in self.texts:
-            change = self.inputs.files.get(path)
-            if change is not None:
-                self.texts[path] = change.head_source or ""
-            else:
-                self.texts[path] = _head_source(self.inputs.root, path) or ""
-        return self.texts[path]
+        cached = self.texts.get(path)
+        if cached is not None:
+            return cached
+        change = self.inputs.files.get(path)
+        if change is not None:
+            content = change.head_source or ""
+            self.texts[path] = content
+            return content
+        content = _head_source(self.inputs.root, path) or ""
+        if len(self.texts) < 256:
+            self.texts[path] = content
+        return content
 
     def tokens(self, path: str) -> set[str]:
-        if path not in self.token_cache:
-            identifier = _GO_IDENTIFIER if path.endswith(GO_SUFFIX) else _IDENTIFIER
-            self.token_cache[path] = set(identifier.findall(self.text(path)))
-        return self.token_cache[path]
+        cached = self.token_cache.get(path)
+        if cached is not None:
+            return cached
+        identifier = _GO_IDENTIFIER if path.endswith(GO_SUFFIX) else _IDENTIFIER
+        toks = set(identifier.findall(self.text(path)))
+        if len(self.token_cache) < 2048:
+            self.token_cache[path] = toks
+        return toks
 
     def ensure(self, path: str) -> None:
         if path in self.parsed or path not in self.modules:
@@ -124,15 +133,24 @@ class HeadGraph:
         return any(self._could_call(path, name, kind) for name, kind in targets)
 
     def expand_for(self, targets: list[tuple[str, str]], *, for_reach: bool = False) -> None:
+        direct_budget = getattr(self, "_direct_parse_budget", 512)
+        direct_parses = getattr(self, "_direct_parses", 0)
         for path in self.inputs.project_python_files:
             if not self._wanted(path, targets, for_reach):
                 continue
-            if for_reach and self.reach_parses >= REACH_PARSE_BUDGET:
-                self.reach_capped = True
-                return
             if for_reach:
+                if self.reach_parses >= REACH_PARSE_BUDGET:
+                    self.reach_capped = True
+                    return
                 self.reach_parses += 1
+            else:
+                if direct_parses >= direct_budget:
+                    self.reach_capped = True
+                    self._direct_parses = direct_parses
+                    return
+                direct_parses += 1
             self.ensure(path)
+        self._direct_parses = direct_parses
 
     def ensure_callee(self, name: str) -> None:
         parts = name.split(".")

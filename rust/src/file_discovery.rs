@@ -3,6 +3,7 @@
 
 use ignore::WalkBuilder;
 use pyo3::prelude::*;
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 /// Walk a directory tree and return matching source files, respecting .gitignore.
@@ -21,14 +22,28 @@ pub fn discover_files(
     extensions: Vec<String>,
     exclude_dirs: Option<Vec<String>>,
 ) -> PyResult<Vec<String>> {
-    let exclude = exclude_dirs.unwrap_or_default();
-    let ext_set: std::collections::HashSet<String> =
+    let exclude_set: HashSet<String> = exclude_dirs.unwrap_or_default().into_iter().collect();
+    let ext_set: HashSet<String> =
         extensions.into_iter().map(|ext| ext.to_lowercase()).collect();
 
+    let walk_excludes = exclude_set.clone();
     let walker = WalkBuilder::new(root)
         .hidden(false)
         .git_ignore(true)
         .git_global(false)
+        .filter_entry(move |entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            if entry.file_type().map_or(false, |ft| ft.is_dir()) {
+                if let Some(name) = entry.file_name().to_str() {
+                    if walk_excludes.contains(name) {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
         .build();
 
     let mut files = Vec::new();
@@ -38,15 +53,6 @@ pub fn discover_files(
             Ok(e) => e,
             Err(_) => continue,
         };
-
-        // Skip excluded directories
-        if entry.file_type().map_or(false, |ft| ft.is_dir()) {
-            if let Some(name) = entry.file_name().to_str() {
-                if exclude.iter().any(|ex| ex == name) {
-                    continue;
-                }
-            }
-        }
 
         if !entry.file_type().map_or(false, |ft| ft.is_file()) {
             continue;
@@ -61,7 +67,7 @@ pub fn discover_files(
                 let dominated = path.components().any(|c| {
                     if let std::path::Component::Normal(seg) = c {
                         seg.to_str()
-                            .map_or(false, |s| exclude.iter().any(|ex| ex == s))
+                            .map_or(false, |s| exclude_set.contains(s))
                     } else {
                         false
                     }

@@ -237,23 +237,7 @@ class EvidenceLedger:
         return any(event.kind in wanted for event in self.events(symbol))
 
     def classify(self, symbol: SymbolKey) -> CandidateClassification:
-        events = self.events(symbol)
-        if not events:
-            return CandidateClassification.LIKELY_DEAD
-
-        if any(event.kind == EvidenceKind.VALIDATION_PASS for event in events):
-            return CandidateClassification.VALIDATED_DEAD
-
-        if any(event.kind == EvidenceKind.VALIDATION_FAIL for event in events):
-            return CandidateClassification.ALIVE
-
-        if any(event.kind in ALIVE_EVIDENCE_KINDS for event in events):
-            return CandidateClassification.ALIVE
-
-        if any(event.kind == EvidenceKind.UNCERTAINTY for event in events):
-            return CandidateClassification.UNCERTAIN
-
-        return CandidateClassification.LIKELY_DEAD
+        return _classify_events(self.events_by_symbol.get(symbol, ()))
 
     def decision(
         self,
@@ -262,8 +246,8 @@ class EvidenceLedger:
         definition: Any | None = None,
         threshold: int | None = None,
     ) -> EvidenceDecision:
-        events = self.events(symbol)
-        classification = self.classify(symbol)
+        events = self.events_by_symbol.get(symbol, ())
+        classification = _classify_events(events)
         reason_tags = _decision_reason_tags(
             events,
             classification,
@@ -271,39 +255,38 @@ class EvidenceLedger:
         )
         confidence = _safe_int(getattr(definition, "confidence", None))
         threshold_value = _safe_int(threshold)
+        live_count = 0
+        dead_count = 0
+        uncertainty_count = 0
+        for event in events:
+            kind = event.kind
+            if kind in ALIVE_EVIDENCE_KINDS or kind == EvidenceKind.VALIDATION_FAIL:
+                live_count += 1
+            elif kind in DEAD_EVIDENCE_KINDS or kind == EvidenceKind.VALIDATION_PASS:
+                dead_count += 1
+            elif kind == EvidenceKind.UNCERTAINTY:
+                uncertainty_count += 1
         return EvidenceDecision(
             classification=classification,
             primary_reason=_primary_reason(reason_tags, classification),
             reason_tags=tuple(reason_tags),
             confidence=confidence,
             threshold=threshold_value,
-            live_evidence_count=sum(
-                1
-                for event in events
-                if event.kind in ALIVE_EVIDENCE_KINDS
-                or event.kind == EvidenceKind.VALIDATION_FAIL
-            ),
-            dead_evidence_count=sum(
-                1
-                for event in events
-                if event.kind in DEAD_EVIDENCE_KINDS
-                or event.kind == EvidenceKind.VALIDATION_PASS
-            ),
-            uncertainty_count=sum(
-                1 for event in events if event.kind == EvidenceKind.UNCERTAINTY
-            ),
+            live_evidence_count=live_count,
+            dead_evidence_count=dead_count,
+            uncertainty_count=uncertainty_count,
         )
 
     def summary(self) -> dict[str, Any]:
         counts: dict[str, int] = {}
         uncertainty_reasons: dict[str, int] = {}
-        for symbol in self.events_by_symbol:
-            classification = self.classify(symbol).value
+        for events in self.events_by_symbol.values():
+            classification = _classify_events(events).value
             counts[classification] = counts.get(classification, 0) + 1
             if classification == CandidateClassification.UNCERTAIN.value:
                 reasons = {
                     event.reason
-                    for event in self.events(symbol)
+                    for event in events
                     if event.kind == EvidenceKind.UNCERTAINTY
                 }
                 for reason in reasons:
@@ -323,13 +306,24 @@ class EvidenceLedger:
         *,
         definitions: dict[str, Any] | None = None,
         threshold: int | None = None,
+        qualified_names: set[str] | frozenset[str] | None = None,
     ) -> dict[str, Any]:
         symbols = []
         by_symbol = {
             SymbolKey.from_definition(d): d for d in (definitions or {}).values()
         }
         format_file = None if root is None else _repo_relative_file_formatter(root)
-        for symbol in sorted(self.events_by_symbol):
+        events_by_symbol = self.events_by_symbol
+        keys = (
+            sorted(
+                symbol
+                for symbol in events_by_symbol
+                if symbol.qualified_name in qualified_names
+            )
+            if qualified_names is not None
+            else sorted(events_by_symbol)
+        )
+        for symbol in keys:
             file_name = symbol.file if format_file is None else format_file(symbol.file)
             decision = self.decision(
                 symbol,
@@ -342,9 +336,11 @@ class EvidenceLedger:
                     "qualified_name": symbol.qualified_name,
                     "kind": symbol.kind,
                     "line": symbol.line,
-                    "classification": self.classify(symbol).value,
+                    "classification": decision.classification.value,
                     "decision": decision.to_dict(),
-                    "evidence": [event.to_dict() for event in self.events(symbol)],
+                    "evidence": [
+                        event.to_dict() for event in events_by_symbol[symbol]
+                    ],
                 }
             )
         return {
@@ -656,6 +652,43 @@ def _add_signal_evidence(
         )
 
 
+_SOURCE_SPECIFIC_KINDS = frozenset(
+    {
+        EvidenceKind.REACHABLE_FROM_ROOT,
+        EvidenceKind.TOP_LEVEL_EXECUTION,
+        EvidenceKind.FRAMEWORK_ROOT,
+        EvidenceKind.PACKAGE_ENTRYPOINT,
+        EvidenceKind.TEST_ENTRYPOINT,
+        EvidenceKind.DYNAMIC_PATTERN,
+        EvidenceKind.COVERAGE_HIT,
+        EvidenceKind.TRACE_HIT,
+        EvidenceKind.GREP_RESCUE,
+        EvidenceKind.UNCERTAINTY,
+    }
+)
+
+
+def _classify_events(events: Iterable[EvidenceEvent]) -> CandidateClassification:
+    if not events:
+        return CandidateClassification.LIKELY_DEAD
+
+    has_alive = False
+    has_uncertainty = False
+    for event in events:
+        kind = event.kind
+        if kind == EvidenceKind.VALIDATION_PASS:
+            return CandidateClassification.VALIDATED_DEAD
+        if kind == EvidenceKind.VALIDATION_FAIL or kind in ALIVE_EVIDENCE_KINDS:
+            has_alive = True
+        elif kind == EvidenceKind.UNCERTAINTY:
+            has_uncertainty = True
+    if has_alive:
+        return CandidateClassification.ALIVE
+    if has_uncertainty:
+        return CandidateClassification.UNCERTAIN
+    return CandidateClassification.LIKELY_DEAD
+
+
 def _add_reference_evidence(
     ledger: EvidenceLedger,
     symbol: SymbolKey,
@@ -670,19 +703,10 @@ def _add_reference_evidence(
     if reference_count <= 0:
         return
 
-    source_specific_kinds = {
-        EvidenceKind.REACHABLE_FROM_ROOT,
-        EvidenceKind.TOP_LEVEL_EXECUTION,
-        EvidenceKind.FRAMEWORK_ROOT,
-        EvidenceKind.PACKAGE_ENTRYPOINT,
-        EvidenceKind.TEST_ENTRYPOINT,
-        EvidenceKind.DYNAMIC_PATTERN,
-        EvidenceKind.COVERAGE_HIT,
-        EvidenceKind.TRACE_HIT,
-        EvidenceKind.GREP_RESCUE,
-        EvidenceKind.UNCERTAINTY,
-    }
-    if ledger.has_kind(symbol, *source_specific_kinds):
+    if any(
+        event.kind in _SOURCE_SPECIFIC_KINDS
+        for event in ledger.events_by_symbol.get(symbol, ())
+    ):
         return
 
     ledger.add(
@@ -713,7 +737,8 @@ def _add_deadness_evidence(
     if search is not None:
         searched = search.details(definition)
 
-    unreachable_group = "unreachable_group" in dict(_iter_heuristic_refs(definition))
+    raw_refs = getattr(definition, "heuristic_refs", None)
+    unreachable_group = isinstance(raw_refs, dict) and "unreachable_group" in raw_refs
     if unreachable_group:
         ledger.add(
             symbol,
@@ -748,7 +773,10 @@ def _add_deadness_evidence(
             ),
         )
 
-    if not ledger.has_kind(symbol, *ENTRYPOINT_EVIDENCE_KINDS):
+    if not any(
+        event.kind in ENTRYPOINT_EVIDENCE_KINDS
+        for event in ledger.events_by_symbol.get(symbol, ())
+    ):
         ledger.add(
             symbol,
             EvidenceEvent(
@@ -1063,19 +1091,22 @@ def _has_event_kind(events: list[EvidenceEvent], kind: EvidenceKind) -> bool:
     return any(event.kind == kind for event in events)
 
 
+_EVENT_REASON_TAGS = {
+    EvidenceKind.STATIC_REFERENCE: "static_reference",
+    EvidenceKind.REACHABLE_FROM_ROOT: "reachable_from_root",
+    EvidenceKind.TOP_LEVEL_EXECUTION: "top_level_execution",
+    EvidenceKind.FRAMEWORK_ROOT: "framework_root",
+    EvidenceKind.PACKAGE_ENTRYPOINT: "package_entrypoint",
+    EvidenceKind.TEST_ENTRYPOINT: "test_entrypoint",
+    EvidenceKind.DYNAMIC_PATTERN: "dynamic_pattern",
+    EvidenceKind.COVERAGE_HIT: "coverage_hit",
+    EvidenceKind.TRACE_HIT: "trace_hit",
+    EvidenceKind.GREP_RESCUE: "grep_rescue",
+}
+
+
 def _event_reason_tag(kind: EvidenceKind) -> str:
-    return {
-        EvidenceKind.STATIC_REFERENCE: "static_reference",
-        EvidenceKind.REACHABLE_FROM_ROOT: "reachable_from_root",
-        EvidenceKind.TOP_LEVEL_EXECUTION: "top_level_execution",
-        EvidenceKind.FRAMEWORK_ROOT: "framework_root",
-        EvidenceKind.PACKAGE_ENTRYPOINT: "package_entrypoint",
-        EvidenceKind.TEST_ENTRYPOINT: "test_entrypoint",
-        EvidenceKind.DYNAMIC_PATTERN: "dynamic_pattern",
-        EvidenceKind.COVERAGE_HIT: "coverage_hit",
-        EvidenceKind.TRACE_HIT: "trace_hit",
-        EvidenceKind.GREP_RESCUE: "grep_rescue",
-    }.get(kind, "")
+    return _EVENT_REASON_TAGS.get(kind, "")
 
 
 def _primary_reason(

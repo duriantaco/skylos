@@ -9,7 +9,10 @@ from skylos.config import load_config, path_override_ignore_reason
 from skylos.core.evidence_contract import attach_evidence_contract
 from skylos.core.review_context import review_config_hash_for_category
 from skylos.reporting.architecture_result import attach_circular_and_architecture
+from skylos.core.generated_files import finding_in_files
 from skylos.reporting.dead_code_result import (
+    _candidate_disposition,
+    _evidence_by_name,
     dead_code_candidate_decisions,
     dead_code_evidence,
     dead_code_search_facts,
@@ -88,6 +91,7 @@ def build_analysis_result(
     include_review_proofs=False,
     review_config=None,
     enable_dead_code=True,
+    include_bulk_context=True,
 ):
     """Assemble the final result dict from analysis outputs."""
     architecture_main_guard_modules = _normal_set(architecture_main_guard_modules)
@@ -115,13 +119,26 @@ def build_analysis_result(
             analyzer.defs, getattr(analyzer, "_ts_demoted_exports", ())
         )
         search = dead_code_search_facts(analyzer, path, files_searched=len(files or ()))
+        evidence_names = (
+            None
+            if include_bulk_context
+            else {
+                definition.name
+                for definition in analyzer.defs.values()
+                if definition.references == 0
+                and not definition.is_exported
+                and definition.confidence > 0
+            }
+        )
         ledger, evidence = dead_code_evidence(
             analyzer,
             path,
             pyproject_entrypoint_qnames,
             threshold=thr,
             search=search,
+            qualified_names=evidence_names,
         )
+        evidence_by_name = _evidence_by_name(evidence)
         unused, rescued, abstained = dead_code_candidate_decisions(
             analyzer,
             thr,
@@ -129,6 +146,7 @@ def build_analysis_result(
             review_config=project_cfg,
             include_review_proofs=include_review_proofs,
             search=search,
+            evidence_by_name=evidence_by_name,
         )
         unused = _without_config_ignored_dead_code(unused, project_cfg)
         chains = getattr(analyzer, "_import_chains", None)
@@ -153,7 +171,11 @@ def build_analysis_result(
         empty_files = without_report_only_files(
             empty_files, report_only_file_keys(analyzer)
         )
-        context_map = definition_context(analyzer, thr, evidence)
+        context_map = (
+            definition_context(analyzer, thr, evidence, evidence_by_name=evidence_by_name)
+            if include_bulk_context
+            else {}
+        )
         whitelisted = whitelisted_definitions(analyzer, all_suppressed)
     else:
         from skylos.deadcode.evidence import EvidenceLedger
@@ -210,7 +232,7 @@ def build_analysis_result(
     fold_findings_into_unused_files(result)
     if enable_dead_code:
         hidden_parameters = _hidden_parameter_count(
-            analyzer, thr, evidence, project_cfg
+            analyzer, thr, evidence, project_cfg, evidence_by_name=evidence_by_name
         )
         if hidden_parameters:
             # Unused parameters are below the default threshold (callback and
@@ -291,28 +313,68 @@ def build_analysis_result(
     return result
 
 
-def _hidden_parameter_count(analyzer, thr, evidence, project_cfg) -> int:
+def _has_hidden_parameter_at_cap(definitions, cap: int) -> bool:
+    for definition in definitions:
+        if (
+            getattr(definition, "type", None) == "parameter"
+            and getattr(definition, "references", 0) == 0
+            and getattr(definition, "confidence", 0) == cap
+        ):
+            return True
+    return False
+
+
+def _is_hidden_parameter_candidate(
+    definition, *, cap, thr, evidence_by_name, norm_cache, report_only_keys
+) -> bool:
+    if (
+        getattr(definition, "type", None) != "parameter"
+        or getattr(definition, "references", 0) != 0
+        or getattr(definition, "is_exported", False)
+    ):
+        return False
+    conf = getattr(definition, "confidence", 0)
+    if conf < cap or conf >= thr:
+        return False
+    if (
+        _candidate_disposition(definition, cap, evidence_by_name, norm_cache)
+        != "reported"
+    ):
+        return False
+    return not (
+        report_only_keys
+        and finding_in_files({"file": str(definition.filename)}, report_only_keys)
+    )
+
+
+def _hidden_parameter_count(
+    analyzer, thr, evidence, project_cfg, *, evidence_by_name=None
+) -> int:
     """Unused parameters the threshold hides, counted as the report would list
     them at the parameter cap (same decisions, same report-scope filtering)."""
     from skylos.deadcode.confidence import CONFIDENCE_CAPS
 
     cap = CONFIDENCE_CAPS["signature_parameter"]
-    if cap >= thr or not any(
-        getattr(definition, "type", None) == "parameter"
-        and getattr(definition, "references", 0) == 0
-        and getattr(definition, "confidence", 0) == cap
-        for definition in analyzer.defs.values()
-    ):
+    if cap >= thr or not _has_hidden_parameter_at_cap(analyzer.defs.values(), cap):
         return 0
-    listed, _rescued, _abstained = dead_code_candidate_decisions(
-        analyzer, cap, evidence, review_config=project_cfg
+    if evidence_by_name is None:
+        evidence_by_name = _evidence_by_name(evidence)
+    report_only_keys = report_only_file_keys(analyzer)
+    scoped_keys = getattr(analyzer, "_dead_code_scope_keys", None)
+    norm_cache: dict[str, str] = {}
+    return sum(
+        1
+        for key, definition in analyzer.defs.items()
+        if (scoped_keys is None or key in scoped_keys)
+        and _is_hidden_parameter_candidate(
+            definition,
+            cap=cap,
+            thr=thr,
+            evidence_by_name=evidence_by_name,
+            norm_cache=norm_cache,
+            report_only_keys=report_only_keys,
+        )
     )
-    hidden = [
-        item
-        for item in listed
-        if item.get("type") == "parameter" and item.get("confidence", 100) < thr
-    ]
-    return len(without_report_only_files(hidden, report_only_file_keys(analyzer)))
 
 
 def _attach_effective_review_config_hashes(result, root_config):

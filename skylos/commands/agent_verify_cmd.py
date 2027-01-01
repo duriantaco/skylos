@@ -725,6 +725,7 @@ def _create_fix_branch(
             capture_output=True,
             text=True,
             encoding="utf-8",
+            timeout=30,
         )
         apply_patches(patches, project_root, dry_run=False)
         subprocess.run(
@@ -734,6 +735,7 @@ def _create_fix_branch(
             capture_output=True,
             text=True,
             encoding="utf-8",
+            timeout=30,
         )
         commit_msg = (
             f"fix: remove {summary['total_patches']} dead code items "
@@ -746,10 +748,13 @@ def _create_fix_branch(
             capture_output=True,
             text=True,
             encoding="utf-8",
+            timeout=30,
         )
         _print_pr_guidance(console, branch_name, commit_msg)
-    except subprocess.CalledProcessError as exc:
-        console.print(f"\n[warn]Git operation failed: {exc.stderr or exc}[/warn]")
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        console.print(
+            f"\n[warn]Git operation failed: {getattr(exc, 'stderr', None) or exc}[/warn]"
+        )
 
 
 def _print_pr_guidance(console: Console, branch_name: str, commit_msg: str) -> None:

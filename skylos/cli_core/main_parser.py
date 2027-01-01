@@ -146,12 +146,12 @@ def build_main_parser(*, version: str) -> argparse.ArgumentParser:
     parser.add_argument(
         "--refresh-cache",
         action="store_true",
-        help="Rerun --trace and overwrite its cache entry.",
+        help="Recompute and overwrite persistent file-analysis and --trace caches.",
     )
     parser.add_argument(
         "--no-cache",
         action="store_true",
-        help="Disable trace cache even when --cache is set.",
+        help="Disable persistent file-analysis and --trace caches.",
     )
     parser.add_argument(
         "--coverage",
@@ -280,6 +280,37 @@ def build_main_parser(*, version: str) -> argparse.ArgumentParser:
         type=int,
         default=60,
         help="Confidence threshold (0-100). Lower = include more. Default: 60",
+    )
+    parser.add_argument(
+        "-j",
+        "--jobs",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "Worker processes for parallel file analysis "
+            "(0 = auto, 1 = sequential; overrides SKYLOS_JOBS)."
+        ),
+    )
+    parser.add_argument(
+        "--max-file-size",
+        type=int,
+        default=None,
+        metavar="BYTES",
+        help=(
+            "Maximum source file size in bytes to parse "
+            "(default: 2000000; overrides SKYLOS_MAX_FILE_BYTES)."
+        ),
+    )
+    parser.add_argument(
+        "--file-timeout",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help=(
+            "Per-file worker timeout in seconds for parallel analysis "
+            "(0 disables timeout, default: 120; overrides SKYLOS_FILE_TIMEOUT)."
+        ),
     )
     parser.add_argument(
         "--interactive", "-i", action="store_true", help="Select items to remove"

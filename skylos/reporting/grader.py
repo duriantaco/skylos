@@ -80,26 +80,31 @@ def score_to_letter(score: int) -> str:
     return "F"
 
 
+_MAX_LOC_FILE_BYTES = 4_000_000
+
+
 def count_lines_of_code(files: list[Path] | list[str]) -> int:
     total = 0
     for f in files:
         p = Path(f)
         prefix = _COMMENT_PREFIXES.get(p.suffix)
         try:
-            text = p.read_text(errors="replace", encoding="utf-8")
+            if p.is_symlink() or p.stat().st_size > _MAX_LOC_FILE_BYTES:
+                continue
+            with p.open("r", encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    if (
+                        prefix
+                        and stripped.startswith(prefix)
+                        and not stripped.startswith(prefix * 2 + "!")
+                    ):
+                        continue
+                    total += 1
         except (OSError, UnicodeDecodeError):
             continue
-        for line in text.splitlines():
-            stripped = line.strip()
-            if not stripped:
-                continue
-            if (
-                prefix
-                and stripped.startswith(prefix)
-                and not stripped.startswith(prefix * 2 + "!")
-            ):
-                continue
-            total += 1
     return total
 
 

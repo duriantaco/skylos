@@ -1442,13 +1442,18 @@ def _default_exclude_folders() -> set[str]:
     }
 
 
+_MAX_DISCOVER_PYTHON_BYTES = 2_000_000
+
+
 def _scan_python_file(
     root: Path, py_file: Path
 ) -> tuple[str, _LLMDetectorVisitor] | None:
     try:
+        if py_file.is_symlink() or py_file.stat().st_size > _MAX_DISCOVER_PYTHON_BYTES:
+            return None
         source = py_file.read_text(encoding="utf-8", errors="ignore")
         tree = ast.parse(source, filename=str(py_file))
-    except (SyntaxError, UnicodeDecodeError):
+    except (OSError, SyntaxError, UnicodeDecodeError, RecursionError):
         return None
 
     rel = str(py_file.relative_to(root))

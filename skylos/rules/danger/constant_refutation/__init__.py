@@ -72,11 +72,11 @@ def _in_scope(finding, rules, skylos_constant_reasons) -> bool:
 
 
 def _project_inspects_frames(project) -> bool:
-    for rel in project.py_files():
-        try:
-            text = (project.root / rel).read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            return True
+    py_files = project.py_files()
+    if getattr(project, "over_budget", False):
+        return True
+    for rel in py_files:
+        text = project.text(rel)
         if _FRAME_ACCESS.search(text):
             return True
     return False

@@ -190,6 +190,9 @@ def run_analyze(*args, **kwargs):
     return run_analyze_impl(*args, **kwargs)
 
 
+_REAL_RUN_ANALYZE = run_analyze
+
+
 def resolve_llm_runtime(*args, **kwargs):
     from skylos.llm.runtime import resolve_llm_runtime as resolve_llm_runtime_impl
 
@@ -247,12 +250,16 @@ def _read_staged_text(project_root: Path, relpath: str) -> str | None:
     command = worktree_safe_git_command(["show", f":{relpath}"], project_root)
     if command is None:
         return None
-    result = subprocess.run(
-        command,
-        capture_output=True,
-        cwd=project_root,
-        env=read_only_git_environment(),
-    )
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            cwd=project_root,
+            env=read_only_git_environment(),
+            timeout=30,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
     if result.returncode != 0:
         return None
     if Path(relpath).suffix.lower() in ECMASCRIPT_SOURCE_SUFFIXES:
@@ -311,12 +318,16 @@ def _list_dirty_relevant_paths(
     )
     if command is None:
         return None
-    result = subprocess.run(
-        command,
-        capture_output=True,
-        cwd=project_root,
-        env=read_only_git_environment(),
-    )
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            cwd=project_root,
+            env=read_only_git_environment(),
+            timeout=30,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
     if result.returncode != 0:
         return None
     relevant = []
@@ -505,12 +516,17 @@ def _create_precommit_snapshot(project_root: Path):
     if command is None:
         snapshot_dir.cleanup()
         return None, None
-    result = subprocess.run(
-        command,
-        capture_output=True,
-        cwd=project_root,
-        env=read_only_git_environment(),
-    )
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            cwd=project_root,
+            env=read_only_git_environment(),
+            timeout=60,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        snapshot_dir.cleanup()
+        return None, None
     if result.returncode != 0:
         snapshot_dir.cleanup()
         return None, None
@@ -826,30 +842,42 @@ def _get_cached_changed_line_ranges(
 ) -> list[dict] | None:
     from skylos.cicd.review import _parse_unified_diff
 
-    args = [
-        "diff",
-        "--cached",
-        "--unified=0",
-        "--no-color",
-        "--src-prefix=a/",
-        "--dst-prefix=b/",
-    ]
-    if staged_paths:
-        args.extend(["--", *staged_paths])
-    # A rendered diff runs configured textconv and diff drivers: neutralize
-    # them, or report "cannot tell" (None).
-    command = worktree_safe_git_command(args, project_root, literal_pathspecs=True)
-    if command is None:
-        return None
-    result = subprocess.run(
-        command,
-        capture_output=True,
-        cwd=project_root,
-        env=read_only_git_environment(),
+    chunks: list[list[str] | None] = (
+        [staged_paths[i : i + 200] for i in range(0, len(staged_paths), 200)]
+        if staged_paths
+        else [None]
     )
-    if result.returncode != 0:
-        return None
-    return _parse_unified_diff(result.stdout.decode("utf-8", errors="replace"))
+    all_ranges: list[dict] = []
+    for chunk in chunks:
+        args = [
+            "diff",
+            "--cached",
+            "--unified=0",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+        ]
+        if chunk:
+            args.extend(["--", *chunk])
+        # A rendered diff runs configured textconv and diff drivers: neutralize
+        # them, or report "cannot tell" (None).
+        command = worktree_safe_git_command(args, project_root, literal_pathspecs=True)
+        if command is None:
+            return None
+        try:
+            result = subprocess.run(
+                command,
+                capture_output=True,
+                cwd=project_root,
+                env=read_only_git_environment(),
+                timeout=30,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+        if result.returncode != 0:
+            return None
+        all_ranges.extend(_parse_unified_diff(result.stdout.decode("utf-8", errors="replace")))
+    return all_ranges
 
 
 def _filter_precommit_findings_to_changed_lines(
@@ -4976,7 +5004,7 @@ def main() -> None:
                 staged_result = _sp.run(
                     staged_command,
                     capture_output=True,
-                    cwd=project_root,
+                cwd=project_root,
                     env=read_only_git_environment(),
                 )
                 if staged_result.returncode != 0:

@@ -13,7 +13,7 @@ from __future__ import annotations
 import os
 import posixpath
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from fnmatch import fnmatchcase
 from functools import lru_cache
 from pathlib import Path
@@ -55,21 +55,34 @@ def is_listener_folder(root: str, relative: str) -> bool:
 def _listener_folders(root: str) -> frozenset[str]:
     """The folders that discovery reads; none when discovery is off."""
     bootstrap = os.path.join(root, "bootstrap", "app.php")
-    providers = [str(path) for path in _provider_files(root)]
+    providers = (str(path) for path in _provider_files(root))
     if not _is_enabled(_read_source(bootstrap), providers):
         return frozenset()
     folders = {_DEFAULT_FOLDER}
-    for path in [bootstrap, *providers]:
-        folders.update(_configured_folders(root, path))
+    folders.update(_configured_folders(root, bootstrap))
+    for path in _provider_files(root):
+        folders.update(_configured_folders(root, str(path)))
     return frozenset(folders)
 
 
-def _provider_files(root: str) -> list[Path]:
+def _provider_files(root: str) -> Iterator[Path]:
     providers = Path(root, "app", "Providers")
-    return sorted(providers.rglob("*.php")) if providers.is_dir() else []
+    if not providers.is_dir() or providers.is_symlink():
+        return
+    for dirpath, dirnames, filenames in os.walk(providers, followlinks=False):
+        dirnames[:] = sorted(
+            name for name in dirnames
+            if name not in {".git", "vendor", "node_modules"}
+        )
+        base = Path(dirpath)
+        for name in sorted(filenames):
+            if name.endswith(".php"):
+                path = base / name
+                if not path.is_symlink() and path.is_file():
+                    yield path
 
 
-def _is_enabled(bootstrap: str, providers: list[str]) -> bool:
+def _is_enabled(bootstrap: str, providers: Iterable[str]) -> bool:
     if any(
         _SHOULD_DISCOVER_EVENTS_TRUE_RE.search(_read_source(path)) for path in providers
     ):

@@ -19,7 +19,6 @@ from skylos.deadcode.python_project_sources import (
     alternatives,
     merge,
 )
-from skylos.deadcode.python_source_proofs import _scope_nodes
 
 
 def _items(value):
@@ -509,6 +508,8 @@ def _comprehension(index, node, path, env):
     pending = [(0, dict(env))]
     steps = 0
     while pending and steps < 2048:
+        if index.budget > 150_000 or index.owner_steps > 1_000_000:
+            break
         steps += 1
         position, local = pending.pop()
         if position == len(node.generators):
@@ -525,9 +526,11 @@ def _comprehension(index, node, path, env):
         if iterable is None:
             items = [None]
         for item in items:
+            if index.budget > 150_000 or index.owner_steps > 1_000_000:
+                break
             bound = dict(local)
             _assign(index, generator.target, item, path, bound)
-            if any(
+            if generator.ifs and any(
                 index.evaluate(condition, path, bound) is False
                 for condition in generator.ifs
             ):
@@ -642,6 +645,8 @@ def block(index, statements, path, env):
             if iterable is None:
                 items = [None]
             for item in items:
+                if index.budget > 150_000 or index.owner_steps > 1_000_000:
+                    break
                 _assign(index, node.target, item, path, env)
                 found, flow = block(index, node.body, path, env)
                 returns.extend(found)
@@ -735,10 +740,6 @@ def _arguments_key(env) -> tuple:
     )
 
 
-def _has_yield(scope):
-    return any(_scope_nodes(scope, only=(ast.Yield, ast.YieldFrom)))
-
-
 def call_function(index, function, arguments, keywords):
     active = getattr(index, "active_calls", set())
     index.active_calls = active
@@ -808,7 +809,7 @@ def call_function(index, function, arguments, keywords):
         index.completed.add((function.path, id(function.node)))
         if flow == "raise":
             return None
-        if _has_yield(function.node):
+        if index.is_generator(function.node):
             return env.yielded
         if not values:
             return NULL

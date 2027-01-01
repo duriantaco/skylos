@@ -569,29 +569,50 @@ def _coerce_line_set(value, fallback) -> set[int]:
 
 
 def _check_inline_ignore(def_obj, visitor):
-    suppression_lines = _coerce_line_set(
-        getattr(def_obj, "suppression_lines", None),
-        def_obj.line,
-    )
-    ignore_lines = _coerce_line_set(getattr(visitor, "ignore_lines", None), -1)
-    if suppression_lines & ignore_lines:
-        return _suppress(def_obj, "inline ignore comment")
-    rule_id = DEAD_CODE_RULE_BY_TYPE.get(def_obj.type)
+    raw_ignore = getattr(visitor, "ignore_lines", None)
     ignore_rules_by_line = getattr(visitor, "ignore_rules_by_line", None)
-    if rule_id and isinstance(ignore_rules_by_line, dict):
-        for line in suppression_lines:
-            if rule_id in ignore_rules_by_line.get(line, ()):
-                return _suppress(def_obj, "inline ignore comment", code=rule_id)
-    noqa_codes_by_line = getattr(visitor, "noqa_codes_by_line", None) or {}
-    if not isinstance(noqa_codes_by_line, dict):
-        noqa_codes_by_line = {}
-    noqa_codes = None
-    for line in sorted(suppression_lines):
-        if line in noqa_codes_by_line:
-            noqa_codes = noqa_codes_by_line[line]
-            break
-    if noqa_codes is None:
+    noqa_codes_by_line = getattr(visitor, "noqa_codes_by_line", None)
+    if not raw_ignore and not ignore_rules_by_line and not noqa_codes_by_line:
         return None
+    raw_suppression = getattr(def_obj, "suppression_lines", None)
+    if raw_suppression is None:
+        if isinstance(raw_ignore, (set, frozenset)):
+            if def_obj.line in raw_ignore:
+                return _suppress(def_obj, "inline ignore comment")
+        elif raw_ignore is not None and def_obj.line in _coerce_line_set(
+            raw_ignore, -1
+        ):
+            return _suppress(def_obj, "inline ignore comment")
+        rule_id = DEAD_CODE_RULE_BY_TYPE.get(def_obj.type)
+        if rule_id and isinstance(ignore_rules_by_line, dict):
+            if rule_id in ignore_rules_by_line.get(def_obj.line, ()):
+                return _suppress(def_obj, "inline ignore comment", code=rule_id)
+        if not isinstance(noqa_codes_by_line, dict) or def_obj.line not in noqa_codes_by_line:
+            return None
+        noqa_codes = noqa_codes_by_line[def_obj.line]
+    else:
+        suppression_lines = _coerce_line_set(raw_suppression, def_obj.line)
+        ignore_lines = (
+            raw_ignore
+            if isinstance(raw_ignore, (set, frozenset))
+            else _coerce_line_set(raw_ignore, -1)
+        )
+        if suppression_lines & ignore_lines:
+            return _suppress(def_obj, "inline ignore comment")
+        rule_id = DEAD_CODE_RULE_BY_TYPE.get(def_obj.type)
+        if rule_id and isinstance(ignore_rules_by_line, dict):
+            for line in suppression_lines:
+                if rule_id in ignore_rules_by_line.get(line, ()):
+                    return _suppress(def_obj, "inline ignore comment", code=rule_id)
+        if not isinstance(noqa_codes_by_line, dict) or not noqa_codes_by_line:
+            return None
+        noqa_codes = None
+        for line in sorted(suppression_lines):
+            if line in noqa_codes_by_line:
+                noqa_codes = noqa_codes_by_line[line]
+                break
+        if noqa_codes is None:
+            return None
     if not noqa_codes:
         return _suppress(def_obj, "inline ignore comment", code="noqa")
     matching_codes = _NOQA_DEAD_CODE_CODES_BY_TYPE.get(def_obj.type, set())
@@ -704,18 +725,33 @@ def _record_configured_entrypoint(def_obj, analyzer, cfg):
 
 def _check_hard_entrypoint(def_obj):
     if def_obj.simple_name in HARD_ENTRYPOINTS:
-        if Path(str(def_obj.filename)).name == "__main__.py":
+        fname = str(def_obj.filename)
+        if fname.endswith("__main__.py") and Path(fname).name == "__main__.py":
             return _suppress(def_obj, "__main__ entrypoint")
     return None
 
 
 def _check_non_library_path(def_obj, analyzer, cfg):
     extra_dirs = (cfg or {}).get("non_library_dirs", None)
-    non_library_kind = get_non_library_dir_kind(
-        def_obj.filename,
-        getattr(analyzer, "_project_root", None),
-        extra_dirs=extra_dirs,
-    )
+    cache = getattr(analyzer, "_non_library_dir_cache", None)
+    if cache is None and analyzer is not None:
+        try:
+            cache = {}
+            analyzer._non_library_dir_cache = cache
+        except AttributeError:
+            cache = None
+    fname = str(def_obj.filename)
+    cache_key = (fname, getattr(analyzer, "_project_root", None), repr(extra_dirs))
+    if cache is not None and cache_key in cache:
+        non_library_kind = cache[cache_key]
+    else:
+        non_library_kind = get_non_library_dir_kind(
+            def_obj.filename,
+            getattr(analyzer, "_project_root", None),
+            extra_dirs=extra_dirs,
+        )
+        if cache is not None:
+            cache[cache_key] = non_library_kind
     if (
         non_library_kind == "test"
         and def_obj.type == "import"
@@ -943,7 +979,7 @@ def _is_gunicorn_config_path(filename):
 
 
 def _check_gunicorn_config(def_obj):
-    if not _is_python_file(def_obj.filename):
+    if not _is_python_file(def_obj.filename) or "gunicorn" not in str(def_obj.filename).lower():
         return None
     if not _is_gunicorn_config_path(def_obj.filename):
         return None
@@ -958,17 +994,21 @@ def _check_gunicorn_config(def_obj):
     return None
 
 
-def _check_django_drf_structural(def_obj, framework, analyzer=None):
-    if not _is_python_file(def_obj.filename):
-        return None
-    detected = getattr(framework, "detected_frameworks", set())
-    simple_name = def_obj.simple_name
-    _DJANGO_DRF_FRAMEWORKS = {
+_DJANGO_DRF_FRAMEWORKS = frozenset(
+    {
         "django",
         "rest_framework",
         "django_filters",
         "marshmallow",
     }
+)
+
+
+def _check_django_drf_structural(def_obj, framework, analyzer=None):
+    if not _is_python_file(def_obj.filename):
+        return None
+    detected = getattr(framework, "detected_frameworks", set())
+    simple_name = def_obj.simple_name
 
     if def_obj.type == "class" and simple_name == "Meta":
         if "." in def_obj.name and detected & _DJANGO_DRF_FRAMEWORKS:
@@ -1099,21 +1139,22 @@ def _is_django_migration_class(def_obj, framework):
     return "django" in detected or "/migrations/" in filename
 
 
+_DJANGO_CHECKS = (
+    (DJANGO_MODEL_METHODS, DJANGO_MODEL_BASES, "model"),
+    (DJANGO_VIEW_METHODS, DJANGO_VIEW_BASES, None),
+    (DJANGO_ADMIN_METHODS, DJANGO_ADMIN_BASES, None),
+    (DJANGO_FORM_METHODS, DJANGO_FORM_BASES, "form"),
+    (DJANGO_COMMAND_METHODS, DJANGO_COMMAND_BASES, "command"),
+    (DJANGO_APPCONFIG_METHODS, DJANGO_APPCONFIG_BASES, None),
+    (DJANGO_MIDDLEWARE_METHODS, DJANGO_MIDDLEWARE_BASES, None),
+)
+
+
 def _check_django_methods(def_obj, framework, analyzer=None):
     if not _is_python_file(def_obj.filename):
         return None
     detected = getattr(framework, "detected_frameworks", set())
     simple_name = def_obj.simple_name
-
-    _DJANGO_CHECKS = [
-        (DJANGO_MODEL_METHODS, DJANGO_MODEL_BASES, "model"),
-        (DJANGO_VIEW_METHODS, DJANGO_VIEW_BASES, None),
-        (DJANGO_ADMIN_METHODS, DJANGO_ADMIN_BASES, None),
-        (DJANGO_FORM_METHODS, DJANGO_FORM_BASES, "form"),
-        (DJANGO_COMMAND_METHODS, DJANGO_COMMAND_BASES, "command"),
-        (DJANGO_APPCONFIG_METHODS, DJANGO_APPCONFIG_BASES, None),
-        (DJANGO_MIDDLEWARE_METHODS, DJANGO_MIDDLEWARE_BASES, None),
-    ]
 
     for methods, bases, family in _DJANGO_CHECKS:
         if simple_name not in methods or def_obj.type != "method":
@@ -1531,10 +1572,16 @@ def _check_traitlets_hooks(def_obj, analyzer):
         return None
     if def_obj.type != "method" or "." not in def_obj.name:
         return None
-    graph = project_class_graph(analyzer)
     decorators = getattr(def_obj, "decorators", None)
     if not isinstance(decorators, (list, tuple)):
         decorators = ()
+    simple_name = def_obj.simple_name
+    may_be_magic = simple_name.startswith("_") and (
+        simple_name.endswith("_default") or simple_name.endswith("_changed")
+    )
+    if not decorators and not may_be_magic:
+        return None
+    graph = project_class_graph(analyzer)
     for decorator in decorators:
         resolved = graph.resolve_reference(def_obj.filename, str(decorator))
         parts = resolved.split(".")
@@ -1545,7 +1592,9 @@ def _check_traitlets_hooks(def_obj, analyzer):
         ):
             return _suppress(def_obj, f"traitlets @{parts[-1]} handler")
 
-    match = _TRAITLETS_MAGIC_RE.match(def_obj.simple_name)
+    if not may_be_magic:
+        return None
+    match = _TRAITLETS_MAGIC_RE.match(simple_name)
     if not match:
         return None
     owner = graph.owner_class(def_obj)
@@ -1617,6 +1666,22 @@ def _check_drf_inherited_hooks(def_obj, analyzer):
     return None
 
 
+_DEFAULT_SOFT_PATTERNS = SOFT_PATTERNS
+_SOFT_PATTERN_PREFIXES = tuple(
+    pattern[:-1]
+    for pattern, _red, _ctx in SOFT_PATTERNS
+    if pattern.endswith("*") and "*" not in pattern[:-1] and "?" not in pattern and "[" not in pattern
+)
+_SOFT_PATTERN_SUFFIXES = tuple(
+    pattern[1:]
+    for pattern, _red, _ctx in SOFT_PATTERNS
+    if pattern.startswith("*") and "*" not in pattern[1:] and "?" not in pattern and "[" not in pattern
+)
+_SOFT_PATTERNS_SIMPLE_ONLY = (
+    len(_SOFT_PATTERN_PREFIXES) + len(_SOFT_PATTERN_SUFFIXES) == len(SOFT_PATTERNS)
+)
+
+
 def _soft_pattern_reduction(pattern: str, red: int, context, visitor, detected, is_python: bool) -> int:
     if not is_python and (context == "django" or pattern == "pytest_*"):
         return 0
@@ -1628,6 +1693,14 @@ def _soft_pattern_reduction(pattern: str, red: int, context, visitor, detected, 
 
 
 def _check_soft_patterns(def_obj, visitor, framework):
+    simple_name = def_obj.simple_name
+    if (
+        _SOFT_PATTERNS_SIMPLE_ONLY
+        and SOFT_PATTERNS is _DEFAULT_SOFT_PATTERNS
+        and not simple_name.startswith(_SOFT_PATTERN_PREFIXES)
+        and not simple_name.endswith(_SOFT_PATTERN_SUFFIXES)
+    ):
+        return None
     detected = getattr(framework, "detected_frameworks", set())
     is_python = _is_python_file(def_obj.filename)
     reduction = 0
@@ -2126,15 +2199,32 @@ def _apply_standard_reductions(def_obj, analyzer, visitor, framework, confidence
     return confidence
 
 
+def _abstract_method_name_set(analyzer):
+    abstract_methods = getattr(analyzer, "_global_abstract_methods", None)
+    if not abstract_methods:
+        return frozenset()
+    cached = getattr(analyzer, "_global_abstract_method_names_cache", None)
+    if cached is not None and cached[0] is abstract_methods and cached[1] == len(abstract_methods):
+        return cached[2]
+    names = frozenset(
+        name for methods in abstract_methods.values() for name in methods
+    )
+    try:
+        analyzer._global_abstract_method_names_cache = (
+            abstract_methods,
+            len(abstract_methods),
+            names,
+        )
+    except AttributeError:
+        pass
+    return names
+
+
 def _check_heuristic_refs(def_obj, analyzer, confidence):
     is_python = _is_python_file(def_obj.filename)
     if is_python and def_obj.type == "method" and confidence > 0:
-        method_name = def_obj.simple_name
-        abstract_methods = getattr(analyzer, "_global_abstract_methods", {})
-        for abc_class, methods in abstract_methods.items():
-            if method_name in methods:
-                confidence -= 40
-                break
+        if def_obj.simple_name in _abstract_method_name_set(analyzer):
+            confidence -= 40
 
     if is_python and def_obj.type == "method" and "." in def_obj.name:
         parts = def_obj.name.split(".")

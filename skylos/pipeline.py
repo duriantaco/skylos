@@ -622,7 +622,6 @@ def run_pipeline(
     if path.is_file():
         safe_path = _resolve_pipeline_file(path, root)
         files = [safe_path] if safe_path and safe_path.suffix.lower() == ".py" else []
-        source_cache_files = [safe_path] if safe_path else []
         llm_exclude_folders = list(exclude_folders or [])
     else:
         _exc = (
@@ -636,19 +635,9 @@ def run_pipeline(
             root,
             require_python=True,
         )
-        source_cache_files = files
 
     if safe_changed_files is not None:
-        source_cache_files = safe_changed_files
         files = [f for f in safe_changed_files if f.suffix.lower() == ".py"]
-
-    for f in source_cache_files:
-        try:
-            source_cache[_norm(f)] = pathlib.Path(f).read_text(
-                encoding="utf-8", errors="ignore"
-            )
-        except OSError as exc:
-            logger.debug("Skipping unreadable pipeline source file %s: %s", f, exc)
 
     dead_code_findings = static_findings.get("dead_code", [])
     review_index = build_repo_activation_index(
@@ -1101,19 +1090,68 @@ def run_pipeline(
     elif not skip_2b:
         phase_2b_findings = _do_phase_2b()
 
+    norm_cache: dict[str, str] = {}
+
+    def _cached_norm(raw_path) -> str:
+        key = str(raw_path or "")
+        cached = norm_cache.get(key)
+        if cached is None:
+            cached = _norm(key)
+            norm_cache[key] = cached
+        return cached
+
+    by_file: dict[str, list[dict]] = {}
+    by_symbol: dict[tuple[str, str, str], dict] = {}
+
+    def _index_finding(finding: dict) -> None:
+        norm_file = _cached_norm(finding.get("file", ""))
+        by_file.setdefault(norm_file, []).append(finding)
+        full_name = finding.get("full_name", "")
+        finding_type = finding.get("type", "")
+        if full_name and finding_type:
+            by_symbol.setdefault((norm_file, full_name, finding_type), finding)
+
+    for existing in all_findings:
+        _index_finding(existing)
+
+    def _find_indexed_duplicate(new_finding: dict, line_tolerance: int = 3):
+        norm_file = _cached_norm(new_finding.get("file", ""))
+        new_full_name = new_finding.get("full_name", "")
+        new_type = new_finding.get("type", "")
+        if new_full_name and new_type:
+            match = by_symbol.get((norm_file, new_full_name, new_type))
+            if match is not None:
+                return match
+        candidates = by_file.get(norm_file)
+        if not candidates:
+            return None
+        new_line = new_finding.get("line", 0)
+        new_msg = new_finding.get("message", "")[:40].lower()
+        new_rule = new_finding.get("rule_id", "")
+        for existing in candidates:
+            if abs(existing.get("line", 0) - new_line) > line_tolerance:
+                continue
+            if new_rule and new_rule == existing.get("rule_id", ""):
+                return existing
+            if new_msg and new_msg in existing.get("message", "").lower():
+                return existing
+        return None
+
     if phase_2a_findings:
         for f in phase_2a_findings:
-            if not _is_duplicate(f, all_findings):
+            if _find_indexed_duplicate(f) is None:
                 all_findings.append(f)
+                _index_finding(f)
     elif skip_2a and dead_code_findings and not _2a_state["failed"]:
         for f in dead_code_findings:
             f["_confidence"] = "medium"
             all_findings.append(f)
+            _index_finding(f)
 
     llm_only_count = 0
     llm_security_only = []
     for llm_f in phase_2b_findings:
-        dup = _find_duplicate(llm_f, all_findings)
+        dup = _find_indexed_duplicate(llm_f)
         if dup is not None:
             if llm_f.get("suggestion") and not dup.get("suggestion"):
                 dup["suggestion"] = llm_f["suggestion"]
@@ -1125,6 +1163,7 @@ def run_pipeline(
                     dup["security_details"] = llm_f["security_details"]
         else:
             all_findings.append(llm_f)
+            _index_finding(llm_f)
             llm_only_count += 1
             if llm_f.get("_source") == "llm" and llm_f.get("_category") == "security":
                 llm_security_only.append(llm_f)
