@@ -21,7 +21,7 @@ Acceptance rules:
 
 ## Current coverage
 
-The [manifest](manifest.json) has 112 cases with 270 absence checks and 214
+The [manifest](manifest.json) has 114 cases with 273 absence checks and 219
 presence checks. These regression checks do not measure precision or recall
 on unseen repositories.
 
@@ -35,8 +35,10 @@ also check that the guard fails if a required finding disappears.
 | --- | --- | --- |
 | Gunicorn [class paths](fixtures/gunicorn_worker_class/) and [aliases](fixtures/gunicorn_worker_alias/) | Selected worker, logger and request handler | Spare worker and unselected logger |
 | Gunicorn [selection](fixtures/gunicorn_worker_selection/) and [thread override](fixtures/gunicorn_worker_override/) | Config settings and both possible logger branches | Overwritten or unselected classes, a hook-local path and a worker replaced by Gunicorn |
+| Gunicorn [conditional settings](fixtures/gunicorn_worker_condition/) | Logger selected by a constant comparison | Other logger, unselected worker and synchronous worker replaced after parsing a quoted thread count |
 | Django [private fields](fixtures/django_private_form_field/) and [lookalikes](fixtures/django_field_lookalike/) | A field instance declared on a form | Helpers returning text, a constructor returning text and attributes on a plain class |
 | Django [name binding](fixtures/django_field_binding/) | An imported field subclass used on an inherited form | A replaced field and a call after rebinding the constructor |
+| Django [form factory](fixtures/django_field_factory/) | Stable constructor and field decorated with `typing.final` | String attributes from a rebound constructor and a decorator that replaces a field class |
 | Django [model lookup](fixtures/django_model_lookup/) | The method called on the retrieved object and its helper | Uncalled helper |
 | Django [middleware](fixtures/django_registered_mixin/) | Hooks called by the inherited dispatcher | Bypassed hooks and unregistered middleware |
 | Django REST framework [router](fixtures/drf_router/) | Mounted action and its helper | Uncalled helper |

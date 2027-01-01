@@ -2371,6 +2371,33 @@
       }
     },
     {
+      "id": "gunicorn-worker-condition",
+      "path": "fixtures/gunicorn_worker_condition",
+      "description": "A constant selects the logger and excludes a worker. Gunicorn converts the quoted thread count before replacing the selected synchronous worker.",
+      "source": {
+        "repo": "https://github.com/benoitc/gunicorn",
+        "license": "MIT",
+        "notes": "Gunicorn WorkerThreads.validator, validate_pos_int and Config.worker_class in gunicorn/config.py."
+      },
+      "scan": {
+        "grep_verify": false
+      },
+      "expect": {
+        "absent": {
+          "unused_classes": [
+            "workers.TextLogger"
+          ]
+        },
+        "present": {
+          "unused_classes": [
+            "workers.CustomWorker",
+            "workers.LocalSyncWorker",
+            "workers.JsonLogger"
+          ]
+        }
+      }
+    },
+    {
       "id": "django-field-lookalike",
       "path": "fixtures/django_field_lookalike",
       "description": "Django collects field instances from a form. A helper returning text and a plain class with a field instance have no such effect.",
@@ -2420,6 +2447,33 @@
           "unused_variables": [
             "reports.ReportForm.title",
             "reports.ReportForm.description"
+          ]
+        }
+      }
+    },
+    {
+      "id": "django-field-factory",
+      "path": "fixtures/django_field_factory",
+      "description": "A form factory resolves globals when called. A rebound constructor and a decorator returning str produce ordinary attributes. The standard typing.final decorator preserves the field class.",
+      "source": {
+        "repo": "https://github.com/django/django",
+        "license": "BSD-3-Clause",
+        "notes": "Django DeclarativeFieldsMetaclass collects Field instances from the completed class namespace."
+      },
+      "scan": {
+        "grep_verify": false
+      },
+      "expect": {
+        "absent": {
+          "unused_variables": [
+            "firmware",
+            "code"
+          ]
+        },
+        "present": {
+          "unused_variables": [
+            "stale",
+            "label"
           ]
         }
       }

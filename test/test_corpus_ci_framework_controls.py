@@ -57,6 +57,13 @@ CONTROLS = {
     "gunicorn-worker-override": {
         "unused_classes": ["workers.LocalSyncWorker", "workers.LocalLogger"]
     },
+    "gunicorn-worker-condition": {
+        "unused_classes": [
+            "workers.CustomWorker",
+            "workers.LocalSyncWorker",
+            "workers.JsonLogger",
+        ]
+    },
     "django-field-lookalike": {
         "unused_variables": [
             "records.ReportForm.heading",
@@ -71,6 +78,7 @@ CONTROLS = {
             "reports.ReportForm.description",
         ]
     },
+    "django-field-factory": {"unused_variables": ["stale", "label"]},
     "django-model-lookup": {"unused_functions": ["shop.models.never_called"]},
     "django-registered-mixin": {
         "unused_functions": [

@@ -53,8 +53,16 @@ _FIELDS = {
 }
 
 
-def _plain_subclass(node, *, field):
-    if node.decorator_list or node.keywords:
+def _plain_subclass(model, expand, *, field):
+    node = model.node
+    if node.keywords:
+        return False
+    # typing.final returns the original class. Other decorators can replace it.
+    if any(
+        not isinstance(expr, (ast.Name, ast.Attribute))
+        or expand(name, model.path) != "typing.final"
+        for expr, (name, _) in zip(node.decorator_list, model.decorators)
+    ):
         return False
     if any(not isinstance(base, (ast.Name, ast.Attribute)) for base in node.bases):
         return False
@@ -62,14 +70,14 @@ def _plain_subclass(node, *, field):
     return not field or "__new__" not in bound_names(node.body).counts
 
 
-def _has_provider(key, providers, models, ancestors):
+def _has_provider(key, providers, models, ancestors, expand):
     if key in providers:
         return True
     lineage = ancestors(key)
     if providers.isdisjoint(lineage):
         return False
     return all(
-        _plain_subclass(models[base].node, field=providers is _FIELDS)
+        _plain_subclass(models[base], expand, field=providers is _FIELDS)
         for base in lineage | {key}
         if base in models
     )
@@ -90,7 +98,7 @@ def _final_assignments(node):
 
 def declared_form_fields(models, ancestors, expand):
     for key, model in models.items():
-        if not _has_provider(key, _FORMS, models, ancestors):
+        if not _has_provider(key, _FORMS, models, ancestors, expand):
             continue
         active = _final_assignments(model.node)
         for member in model.members:
@@ -99,5 +107,5 @@ def declared_form_fields(models, ancestors, expand):
             if not isinstance(getattr(member.node, "value", None), ast.Call):
                 continue
             provider = expand(member.value_provider, model.path)
-            if _has_provider(provider, _FIELDS, models, ancestors):
+            if _has_provider(provider, _FIELDS, models, ancestors, expand):
                 yield model.path, member.node.lineno, member.name
