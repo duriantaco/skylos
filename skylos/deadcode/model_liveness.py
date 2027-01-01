@@ -11,6 +11,7 @@ from skylos.analysis.known_patterns import (
     PYDANTIC_MODEL_METHODS,
     PYDANTIC_VALIDATOR_DECORATORS,
 )
+from skylos.deadcode._model_scope import ModelScope
 from skylos.deadcode._reachability_bindings import (
     FUNCTION_NODES,
     ModuleInfo,
@@ -18,11 +19,13 @@ from skylos.deadcode._reachability_bindings import (
     bound_names,
     import_bindings,
 )
+from skylos.deadcode.django_form_fields import declared_form_fields
 from skylos.deadcode.framework_liveness import _module_name
 from skylos.deadcode.python_import_roots import ModuleAliases
 from skylos.deadcode.python_proofs import qualified_name
 
 _FRAMEWORKS = {
+    "django",
     "pydantic",
     "pydantic_settings",
     "sqlmodel",
@@ -155,6 +158,8 @@ _ORM_CONFIGURATION = {
 }
 _CLASSVAR = {"typing.ClassVar", "typing_extensions.ClassVar"}
 _ANNOTATED = {"typing.Annotated", "typing_extensions.Annotated"}
+# Bound repeated analysis when factories define and invoke other factories.
+_MAX_FACTORY_CONTEXTS = 8
 
 
 @dataclass
@@ -169,6 +174,7 @@ class _Member:
 @dataclass
 class _Model:
     path: Path
+    node: ast.ClassDef
     bases: tuple[str | None, ...]
     decorators: tuple[tuple[str | None, bool], ...]
     members: list[_Member] = field(default_factory=list)
@@ -200,6 +206,44 @@ def _annotation_heads(annotation, bindings):
     return tuple(heads)
 
 
+def _method(node, bindings):
+    return _Member(
+        node,
+        node.name,
+        decorators=tuple(
+            _qualified_head(decorator, bindings) for decorator in node.decorator_list
+        ),
+    )
+
+
+def _update_bindings(node, bindings, info):
+    if isinstance(node, (ast.Import, ast.ImportFrom)):
+        if any(item.name == "*" for item in node.names):
+            bindings.clear()
+        else:
+            bindings.update(
+                (name, value[1] if value else None)
+                for name, value in import_bindings(node, info).items()
+            )
+        return
+    if isinstance(node, ast.Delete):
+        for target in node.targets:
+            name = _qualified_head(target, bindings)
+            if isinstance(target, ast.Attribute) and name:
+                bindings[name] = None
+    bindings.update(dict.fromkeys(bound_names([node]).counts))
+
+
+def _statements(body):
+    pending = list(reversed(body))
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Constant):
+            pending.extend(reversed(node.body if node.test.value else node.orelse))
+        else:
+            yield node
+
+
 class _ModelBindings:
     def __init__(self, root, parsed_files):
         self.modules = {
@@ -212,75 +256,62 @@ class _ModelBindings:
         self.module_bindings = {}
         self.models = {}
         self.constructors = {}
+        self.factory_contexts = {}
         self.shadowed = {name.partition(".")[0] for name in self.modules}
         for name, parsed in self.modules.items():
+            self.factory_contexts.clear()
             info = ModuleInfo(parsed.path, parsed.tree, {name})
             bindings = {}
             self._scan_scope(parsed.tree.body, bindings, info)
             self.module_bindings[parsed.path] = bindings
 
+    def _scan_factories(self, calls, info):
+        for node, local in calls:
+            seen = self.factory_contexts.setdefault(node, set())
+            if len(seen) >= _MAX_FACTORY_CONTEXTS:
+                continue
+            local.update(dict.fromkeys(bound_names(node.body).counts))
+            local.update(dict.fromkeys(arg.arg for arg in argument_nodes(node.args)))
+            context = frozenset(local.items())
+            if context not in seen:
+                seen.add(context)
+                self._scan_scope(node.body, local, info)
+
     def _scan_scope(self, body, bindings, info, members=None, enclosing=None):
-        pending = list(reversed(body))
-        while pending:
-            node = pending.pop()
-            if isinstance(node, ast.If) and isinstance(node.test, ast.Constant):
-                pending.extend(reversed(node.body if node.test.value else node.orelse))
-            elif isinstance(node, (ast.Import, ast.ImportFrom)):
-                if any(item.name == "*" for item in node.names):
-                    bindings.clear()
-                else:
-                    bindings.update(
-                        (name, value[1] if value else None)
-                        for name, value in import_bindings(node, info).items()
-                    )
-            elif isinstance(node, ast.ClassDef):
-                key = f"@class:{len(self.models)}"
-                model = _Model(
-                    info.path,
-                    tuple(_qualified_head(base, bindings) for base in node.bases),
-                    tuple(
-                        (
-                            _qualified_head(decorator, bindings),
-                            isinstance(decorator, ast.Call),
-                        )
-                        for decorator in node.decorator_list
-                    ),
-                )
-                self.models[key] = model
-                parent = bindings if enclosing is None else enclosing
-                self._scan_scope(node.body, parent.copy(), info, model.members, parent)
-                bindings[node.name] = key
-                if members is not None:
-                    members.append(_Member(node, node.name))
+        scope = enclosing or ModelScope(bindings)
+        for node in _statements(body):
+            if enclosing is None:
+                self._scan_factories(scope.calls(node), info)
+            if isinstance(node, ast.ClassDef):
+                self._scan_class(node, bindings, info, scope, members)
             elif isinstance(node, FUNCTION_NODES):
                 if members is not None:
-                    members.append(
-                        _Member(
-                            node,
-                            node.name,
-                            decorators=tuple(
-                                _qualified_head(decorator, bindings)
-                                for decorator in node.decorator_list
-                            ),
-                        )
-                    )
-                local = (bindings if enclosing is None else enclosing).copy()
-                local.update(dict.fromkeys(bound_names(node.body).counts))
-                local.update(
-                    dict.fromkeys(arg.arg for arg in argument_nodes(node.args))
-                )
-                self._scan_scope(node.body, local, info)
+                    members.append(_method(node, bindings))
                 bindings[node.name] = None
+                scope.defer(node, method=members is not None)
             elif isinstance(node, (ast.Assign, ast.AnnAssign)):
                 self._assignment(node, bindings, info.path, members)
-            elif isinstance(node, ast.Delete):
-                for target in node.targets:
-                    name = _qualified_head(target, bindings)
-                    if isinstance(target, ast.Attribute) and name:
-                        bindings[name] = None
-                bindings.update(dict.fromkeys(bound_names([node]).counts))
             else:
-                bindings.update(dict.fromkeys(bound_names([node]).counts))
+                _update_bindings(node, bindings, info)
+        if enclosing is None:
+            self._scan_factories(scope.remaining(), info)
+
+    def _scan_class(self, node, bindings, info, scope, members):
+        key = f"@class:{len(self.models)}"
+        model = _Model(
+            info.path,
+            node,
+            tuple(_qualified_head(base, bindings) for base in node.bases),
+            tuple(
+                (_qualified_head(decorator, bindings), isinstance(decorator, ast.Call))
+                for decorator in node.decorator_list
+            ),
+        )
+        self.models[key] = model
+        self._scan_scope(node.body, scope.bindings.copy(), info, model.members, scope)
+        bindings[node.name] = key
+        if members is not None:
+            members.append(_Member(node, node.name))
 
     def _assignment(self, node, bindings, path, members):
         value = node.value
@@ -478,6 +509,12 @@ def find_model_members(definitions, parsed_files, root):
         for item in definitions.values()
         if item.type in {"class", "variable", "method", "function"}
     }
+    # Different invocations can reach the same declaration.
+    fields = declared_form_fields(index.models, ancestors, expand)
+    for location in dict.fromkeys(fields):
+        target = definitions_at.get(location)
+        if target is not None and target.type == "variable":
+            yield target, "django_form_field"
     for key, model in index.models.items():
         resolve = partial(expand, importer=model.path)
         model_ancestors = ancestors(key)

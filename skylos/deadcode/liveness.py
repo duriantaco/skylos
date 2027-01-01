@@ -146,6 +146,7 @@ def apply_dead_code_liveness(
     *,
     exclude_folders: Iterable[str] | None = None,
     module_names: dict[str, str] | None = None,
+    module_root: Path | None = None,
     django_converter_classes: frozenset[tuple[str, str]] | None = None,
     progress_callback=None,
 ) -> LivenessReport:
@@ -193,7 +194,9 @@ def apply_dead_code_liveness(
     _rescue_protocol_overrides(classes, class_methods, report)
     for target in find_class_protocol_members(definitions, parsed_files):
         _mark(target, "protocol_override", report)
-    for target, reason in find_model_members(definitions, parsed_files, root):
+    for target, reason in find_model_members(
+        definitions, parsed_files, module_root or root
+    ):
         _mark(target, reason, report)
     _rescue_registration_methods(classes, class_methods, report)
     start_phase(progress_callback, "framework entry points")
@@ -444,7 +447,14 @@ def _mark(defn: Any, reason: str, report: LivenessReport) -> None:
     if refs is not None:
         refs[f"dead_code_liveness:{reason}"] = 1.0
         if reason.startswith(
-            ("flask_web_", "django_web_", "ros_launch_", "celery_", "robot_")
+            (
+                "flask_web_",
+                "django_web_",
+                "ros_launch_",
+                "celery_",
+                "gunicorn_",
+                "robot_",
+            )
         ):
             refs["framework_root"] = 1.0
         if reason in {"unittest_discovery", "pytest_hook"}:

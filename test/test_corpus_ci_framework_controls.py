@@ -43,6 +43,62 @@ CONTROLS = {
         "unused_functions": ["on_message"],
         "unused_variables": ["worker_hint"],
     },
+    "gunicorn-worker-class": {"unused_classes": ["SpareWorker"]},
+    "django-private-form-field": {"unused_variables": ["heading"]},
+    "gunicorn-worker-selection": {
+        "unused_classes": [
+            "app.workers.CustomWorker",
+            "app.workers.OldLogger",
+            "app.workers.UnrelatedWorker",
+        ],
+        "unused_variables": ["settings.worker_class"],
+    },
+    "gunicorn-worker-alias": {"unused_classes": ["workers.VerboseLogger"]},
+    "gunicorn-worker-override": {
+        "unused_classes": ["workers.LocalSyncWorker", "workers.LocalLogger"]
+    },
+    "gunicorn-worker-condition": {
+        "unused_classes": [
+            "workers.CustomWorker",
+            "workers.LocalSyncWorker",
+            "workers.JsonLogger",
+        ]
+    },
+    "django-field-lookalike": {
+        "unused_variables": [
+            "records.ReportForm.heading",
+            "records.ReportForm.caption",
+            "records.Record.stale",
+            "records.Record.unregistered",
+        ]
+    },
+    "django-field-binding": {
+        "unused_variables": [
+            "reports.ReportForm.title",
+            "reports.ReportForm.description",
+        ]
+    },
+    "django-field-factory": {"unused_variables": ["stale", "label"]},
+    "django-model-lookup": {"unused_functions": ["shop.models.never_called"]},
+    "django-registered-mixin": {
+        "unused_functions": [
+            "middleware.Bypass.process_request",
+            "middleware.Deferred.process_request",
+            "middleware.Deferred.process_response",
+        ],
+        "unused_classes": ["middleware.Unlisted"],
+    },
+    "drf-router-action": {"unused_functions": ["views.never_called"]},
+    "celery-app-imports": {
+        "unused_variables": [
+            "proj.backup",
+            "proj.celery.app",
+            "proj.jobs.celery",
+            "timetable.spare",
+        ]
+    },
+    "fastapi-dependency-alias": {"unused_parameters": ["main.update_item.unused_flag"]},
+    "fastapi-router-loop": {"unused_functions": ["admin.panel", "admin.summary"]},
     "django-class-based-view": {
         "unused_functions": ["PageRenderer.format_page"],
         "unused_classes": ["PageFormatter"],

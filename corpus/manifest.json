@@ -366,6 +366,54 @@
       }
     },
     {
+      "id": "gunicorn-worker-class",
+      "path": "fixtures/gunicorn_worker_class",
+      "description": "Gunicorn imports the classes that worker_class and logger_class name.",
+      "source": {
+        "repo": "https://github.com/duriantaco/skylos/issues/1464",
+        "license": "Apache-2.0",
+        "notes": "Reduced from issue #1464's worker_class false positive."
+      },
+      "expect": {
+        "absent": {
+          "unused_classes": [
+            "TimeoutWorker",
+            "QuietLogger"
+          ],
+          "unused_functions": [
+            "TimeoutWorker.handle_request"
+          ]
+        },
+        "present": {
+          "unused_classes": [
+            "SpareWorker"
+          ]
+        }
+      }
+    },
+    {
+      "id": "django-private-form-field",
+      "path": "fixtures/django_private_form_field",
+      "description": "A form field stays live when its field class has a private name.",
+      "source": {
+        "repo": "https://github.com/duriantaco/skylos/issues/1464",
+        "license": "Apache-2.0",
+        "notes": "Reduced from issue #1464's private field class false positive."
+      },
+      "expect": {
+        "absent": {
+          "unused_variables": [
+            "firmware"
+          ]
+        },
+        "present": {
+          "unused_variables": [
+            "heading"
+          ]
+        }
+      }
+    },
+    {
       "id": "django-class-based-view",
       "path": "fixtures/django_cbv",
       "description": "Django class-based views should not be treated as dead framework classes.",
@@ -2234,6 +2282,367 @@
             "AlphaLeftover",
             "GammaModel",
             "DeltaModel"
+          ]
+        }
+      }
+    },
+    {
+      "id": "gunicorn-worker-selection",
+      "path": "fixtures/gunicorn_worker_selection",
+      "description": "Gunicorn selects the default worker and the last assigned logger. A setting in an unrelated file does not register a worker.",
+      "source": {
+        "repo": "https://github.com/benoitc/gunicorn",
+        "license": "MIT",
+        "notes": "Gunicorn configuration loading and the unselected dictionary entry from the review of #1465."
+      },
+      "scan": {
+        "grep_verify": false
+      },
+      "expect": {
+        "absent": {
+          "unused_variables": [
+            "gunicorn_conf.worker_class",
+            "gunicorn_conf.logger_class"
+          ]
+        },
+        "present": {
+          "unused_classes": [
+            "app.workers.CustomWorker",
+            "app.workers.OldLogger",
+            "app.workers.UnrelatedWorker"
+          ],
+          "unused_variables": [
+            "settings.worker_class"
+          ]
+        }
+      }
+    },
+    {
+      "id": "gunicorn-worker-alias",
+      "path": "fixtures/gunicorn_worker_alias",
+      "description": "A constant and a dictionary lookup select the worker and logger imported by Gunicorn.",
+      "source": {
+        "repo": "https://github.com/benoitc/gunicorn",
+        "license": "MIT",
+        "notes": "Gunicorn worker_class and logger_class settings from #1464."
+      },
+      "scan": {
+        "grep_verify": false
+      },
+      "expect": {
+        "absent": {
+          "unused_classes": [
+            "workers.TimedWorker",
+            "workers.BasicLogger"
+          ]
+        },
+        "present": {
+          "unused_classes": [
+            "workers.VerboseLogger"
+          ]
+        }
+      }
+    },
+    {
+      "id": "gunicorn-worker-override",
+      "path": "fixtures/gunicorn_worker_override",
+      "description": "Gunicorn substitutes a threaded worker for a synchronous worker with multiple threads. Both logger settings are possible. A hook-local string cannot select a logger.",
+      "source": {
+        "repo": "https://github.com/benoitc/gunicorn",
+        "license": "MIT",
+        "notes": "Gunicorn Config.worker_class and Config.logger_class in gunicorn/config.py."
+      },
+      "scan": {
+        "grep_verify": false
+      },
+      "expect": {
+        "absent": {
+          "unused_classes": [
+            "workers.TextLogger",
+            "workers.JsonLogger"
+          ]
+        },
+        "present": {
+          "unused_classes": [
+            "workers.LocalSyncWorker",
+            "workers.LocalLogger"
+          ]
+        }
+      }
+    },
+    {
+      "id": "gunicorn-worker-condition",
+      "path": "fixtures/gunicorn_worker_condition",
+      "description": "A constant selects the logger and excludes a worker. Gunicorn converts the quoted thread count before replacing the selected synchronous worker.",
+      "source": {
+        "repo": "https://github.com/benoitc/gunicorn",
+        "license": "MIT",
+        "notes": "Gunicorn WorkerThreads.validator, validate_pos_int and Config.worker_class in gunicorn/config.py."
+      },
+      "scan": {
+        "grep_verify": false
+      },
+      "expect": {
+        "absent": {
+          "unused_classes": [
+            "workers.TextLogger"
+          ]
+        },
+        "present": {
+          "unused_classes": [
+            "workers.CustomWorker",
+            "workers.LocalSyncWorker",
+            "workers.JsonLogger"
+          ]
+        }
+      }
+    },
+    {
+      "id": "django-field-lookalike",
+      "path": "fixtures/django_field_lookalike",
+      "description": "Django collects field instances from a form. A helper returning text and a plain class with a field instance have no such effect.",
+      "source": {
+        "repo": "https://github.com/django/django",
+        "license": "BSD-3-Clause",
+        "notes": "Django DeclarativeFieldsMetaclass and the helper from the review of #1465."
+      },
+      "scan": {
+        "grep_verify": false
+      },
+      "expect": {
+        "absent": {
+          "unused_variables": [
+            "records.ReportForm.firmware"
+          ]
+        },
+        "present": {
+          "unused_variables": [
+            "records.ReportForm.heading",
+            "records.ReportForm.caption",
+            "records.Record.stale",
+            "records.Record.unregistered"
+          ]
+        }
+      }
+    },
+    {
+      "id": "django-field-binding",
+      "path": "fixtures/django_field_binding",
+      "description": "An inherited form collects an imported field subclass. Replacing the attribute or rebinding the constructor changes what Django sees.",
+      "source": {
+        "repo": "https://github.com/django/django",
+        "license": "BSD-3-Clause",
+        "notes": "Django DeclarativeFieldsMetaclass reads the completed class namespace."
+      },
+      "scan": {
+        "grep_verify": false
+      },
+      "expect": {
+        "absent": {
+          "unused_variables": [
+            "reports.ReportForm.code"
+          ]
+        },
+        "present": {
+          "unused_variables": [
+            "reports.ReportForm.title",
+            "reports.ReportForm.description"
+          ]
+        }
+      }
+    },
+    {
+      "id": "django-field-factory",
+      "path": "fixtures/django_field_factory",
+      "description": "A form factory resolves globals when called. A rebound constructor and a decorator returning str produce ordinary attributes. The standard typing.final decorator preserves the field class.",
+      "source": {
+        "repo": "https://github.com/django/django",
+        "license": "BSD-3-Clause",
+        "notes": "Django DeclarativeFieldsMetaclass collects Field instances from the completed class namespace."
+      },
+      "scan": {
+        "grep_verify": false
+      },
+      "expect": {
+        "absent": {
+          "unused_variables": [
+            "firmware",
+            "code"
+          ]
+        },
+        "present": {
+          "unused_variables": [
+            "stale",
+            "label"
+          ]
+        }
+      }
+    },
+    {
+      "id": "django-model-lookup",
+      "path": "fixtures/django_model_lookup",
+      "description": "A method called on the result of a model lookup reaches its helper.",
+      "source": {
+        "repo": "https://github.com/django/django",
+        "license": "BSD-3-Clause",
+        "notes": "Django QuerySet.get in #1448."
+      },
+      "scan": {
+        "grep_verify": false
+      },
+      "expect": {
+        "absent": {
+          "unused_functions": [
+            "shop.models.Order.receipt",
+            "shop.models.total_with_tax"
+          ]
+        },
+        "present": {
+          "unused_functions": [
+            "shop.models.never_called"
+          ]
+        }
+      }
+    },
+    {
+      "id": "django-registered-mixin",
+      "path": "fixtures/django_registered_mixin",
+      "description": "Registered middleware uses inherited request and response dispatch unless it replaces the dispatcher.",
+      "source": {
+        "repo": "https://github.com/django/django",
+        "license": "BSD-3-Clause",
+        "notes": "Django MiddlewareMixin.__call__ and the middleware registration in #1402."
+      },
+      "scan": {
+        "grep_verify": false
+      },
+      "expect": {
+        "absent": {
+          "unused_functions": [
+            "middleware.Active.process_request",
+            "middleware.Active.process_response",
+            "middleware.request_value"
+          ]
+        },
+        "present": {
+          "unused_functions": [
+            "middleware.Bypass.process_request",
+            "middleware.Deferred.process_request",
+            "middleware.Deferred.process_response"
+          ],
+          "unused_classes": [
+            "middleware.Unlisted"
+          ]
+        }
+      }
+    },
+    {
+      "id": "drf-router-action",
+      "path": "fixtures/drf_router",
+      "description": "A mounted router exposes the viewset action and reaches its helper.",
+      "source": {
+        "repo": "https://github.com/encode/django-rest-framework",
+        "license": "BSD-3-Clause",
+        "notes": "Django REST framework DefaultRouter and @action in #1401."
+      },
+      "scan": {
+        "grep_verify": false
+      },
+      "expect": {
+        "absent": {
+          "unused_functions": [
+            "views.DeviceViewSet.start",
+            "views.is_known"
+          ]
+        },
+        "present": {
+          "unused_functions": [
+            "views.never_called"
+          ]
+        }
+      }
+    },
+    {
+      "id": "celery-app-imports",
+      "path": "fixtures/celery_app_imports",
+      "description": "Celery follows imported aliases in application lookup order when a Procfile launches a worker or beat.",
+      "source": {
+        "repo": "https://github.com/celery/celery",
+        "license": "BSD-3-Clause",
+        "notes": "Celery find_app and the launch commands in #1429."
+      },
+      "scan": {
+        "grep_verify": false
+      },
+      "expect": {
+        "absent": {
+          "unused_variables": [
+            "proj.jobs.app",
+            "settings.active"
+          ]
+        },
+        "present": {
+          "unused_variables": [
+            "proj.backup",
+            "proj.celery.app",
+            "proj.jobs.celery",
+            "timetable.spare"
+          ]
+        }
+      }
+    },
+    {
+      "id": "fastapi-dependency-alias",
+      "path": "fixtures/fastapi_dependency_alias",
+      "description": "FastAPI resolves an imported Annotated dependency even when the handler never reads its value.",
+      "source": {
+        "repo": "https://github.com/fastapi/fastapi",
+        "license": "MIT",
+        "notes": "FastAPI dependency injection with an Annotated type alias."
+      },
+      "scan": {
+        "grep_verify": false
+      },
+      "expect": {
+        "absent": {
+          "unused_parameters": [
+            "main.update_item.current_user"
+          ],
+          "unused_functions": [
+            "deps.require_user"
+          ]
+        },
+        "present": {
+          "unused_parameters": [
+            "main.update_item.unused_flag"
+          ]
+        }
+      }
+    },
+    {
+      "id": "fastapi-router-loop",
+      "path": "fixtures/fastapi_router_loop",
+      "description": "The app mounts two routers in a loop. Importing another router alone does not expose its handler.",
+      "source": {
+        "repo": "https://github.com/fastapi/fastapi",
+        "license": "MIT",
+        "notes": "FastAPI include_router in an application factory."
+      },
+      "scan": {
+        "grep_verify": false
+      },
+      "expect": {
+        "absent": {
+          "unused_functions": [
+            "orders.list_orders",
+            "orders.order_count",
+            "products.list_products"
+          ]
+        },
+        "present": {
+          "unused_functions": [
+            "admin.panel",
+            "admin.summary"
           ]
         }
       }

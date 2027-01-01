@@ -92,6 +92,11 @@ def find_framework_entrypoint_targets(
 
     for definition, reason in find_pytest_hook_targets(index, parsed, root):
         found[(id(definition), reason)] = (definition, reason)
+    from skylos.deadcode.gunicorn_liveness import find_gunicorn_class_targets
+
+    for definition in find_gunicorn_class_targets(index, parsed, root):
+        reason = "gunicorn_config_class"
+        found[(id(definition), reason)] = (definition, reason)
     return list(found.values())
 
 
