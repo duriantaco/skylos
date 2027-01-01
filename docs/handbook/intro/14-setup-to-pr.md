@@ -75,9 +75,12 @@ extra_protected_paths = ["tests/fixtures/", "data/ledger.json", "golden/"]
 ```
 
 Leave `protected_paths` unset to inherit current and future hook protections.
-An explicit list replaces the defaults. Extras are added last, up to 100
-paths in total. Upgrade CI before switching. Skylos 5.14.0 and earlier
-ignore `extra_protected_paths`.
+An explicit list replaces the defaults. Done adds the extras and then reads
+`protected_paths_file`, if set, from the same base commit. All entries share
+`max_protected_paths`, which defaults to 10,000. Set it to 1,010,000 for a
+million manifest paths plus up to 10,000 inline entries. Invalid or truncated
+lists block by default. Upgrade CI first. Skylos 5.14.0 and earlier ignore
+`extra_protected_paths`, `max_protected_paths` and `protected_paths_file`.
 
 **To run the original tests with the original answers**, use a separate
 CI job alongside Done. Commit a list such as `ci/base-test-paths.txt`

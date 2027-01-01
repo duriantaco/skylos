@@ -379,12 +379,14 @@ def analyze_change(
     a merge queue analyses each pull request's part of a group with the
     queue base commit's settings, never with those of a pull request ahead."""
     from skylos.done.checks import CHECKS, RUN_ORDER, CheckContext, run_check
-    from skylos.done.config import base_config_text, parse_done_config
+    from skylos.done.config import load_done_config_and_text
 
     comparison = open_comparison(path, base_ref)
     if config_ref is not None:
         comparison.config_sha = config_ref
-    pyproject = base_config_text(comparison, sha=comparison.config_sha)
+    done_config, pyproject = load_done_config_and_text(
+        comparison._context, comparison.config_sha
+    )
     config = parse_approval_config(pyproject)
     enabled = set(config.veto_classes)
     result = ApprovalResult(
@@ -394,7 +396,7 @@ def analyze_change(
         head_dirty=comparison.head_dirty,
         config=config,
     )
-    ctx = CheckContext(comparison, parse_done_config(pyproject), run_tests=False)
+    ctx = CheckContext(comparison, done_config, run_tests=False)
 
     check_ids = [*RUN_ORDER, *(c for c in CHECKS if c not in RUN_ORDER)]
     for check_id in check_ids:

@@ -329,9 +329,11 @@ Patterns ending in `/` match everything under that folder. Patterns with
 `*`, `?` or `[` are globs, and `*` matches across folders. Any other pattern
 matches that path or folder. Risk review uses the same
 [protected files](./done-gate.md#protect-fixture-files) as Done.
-Both `protected_paths` and
+The settings `protected_paths`,
 [`extra_protected_paths`](./handbook/intro/14-setup-to-pr.md#protect-the-answers-your-tests-use)
-apply to `guardrail_config_changed`. Test-exclusion rules also read `test_command`.
+and `protected_paths_file` share one [combined limit](./done/fixtures.md#protect-a-large-list-of-files).
+If the selected policy is unreadable or any requested protections are
+omitted, the enabled `guardrail_config_changed` class is incomplete. Test-exclusion rules also read `test_command`.
 The modes under `[tool.skylos.done.checks]` do not apply to the risk review.
 Settings that cannot be used are listed as "Setting ignored" and in
 `settings.problems`.

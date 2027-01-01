@@ -28,6 +28,15 @@ from skylos.core.safe_cache_io import (
 )
 from skylos.done.base import Comparison
 from skylos.done.engine import WAITING_SUMMARY, DoneResult
+from skylos.done.protected_paths import (
+    MAX_OMITTED_PATHS_IN_RECEIPT,
+    MAX_PROTECTED_GLOBS,
+    MAX_PROTECTED_PATHS_LIMIT,
+    MAX_PROTECTED_REASONS,
+    MIN_PROTECTED_PATHS_LIMIT,
+    normalize_protected_entry,
+    omitted_paths_digest,
+)
 
 SCHEMA = "skylos.done-receipt/v1"
 RECEIPTS_DIR = Path(".skylos") / "receipts"
@@ -41,6 +50,7 @@ MAX_EVIDENCE_KEYS = 12
 MAX_MESSAGE = 300
 MAX_EVIDENCE_TEXT = 120
 MAX_PATH = 512
+MAX_MANIFEST_PATH = 4096
 MAX_UNVERIFIED = 5000
 MAX_RECEIPT_BYTES = 8 * 1024 * 1024
 
@@ -188,7 +198,161 @@ def build_receipt(
     type_check = _type_check_report(result)
     if type_check is not None:
         receipt["type_check"] = type_check
+    receipt["protected_paths"] = _protected_paths_report(result)
     return receipt
+
+
+def _protected_paths_report(result: DoneResult) -> dict[str, Any]:
+    audit = result.config.protected_paths_state
+    omitted_paths = [
+        item
+        for item in audit.omitted_paths[:MAX_OMITTED_PATHS_IN_RECEIPT]
+        if len(item) <= MAX_PATH
+    ]
+    reasons = [
+        cleaned
+        for item in audit.reasons[:MAX_PROTECTED_REASONS]
+        if (cleaned := _clean_text(item, MAX_MESSAGE))
+    ]
+    return {
+        "complete": bool(audit.complete),
+        "requested": audit.requested_count,
+        "effective": audit.effective_count,
+        "omitted": audit.omitted_count,
+        "invalid": audit.invalid_count,
+        "limit": audit.limit,
+        "glob_limit": audit.glob_limit,
+        "manifest_file": _clean_path(audit.manifest_file, limit=MAX_MANIFEST_PATH),
+        "omitted_paths": omitted_paths,
+        "omitted_truncated": max(0, audit.omitted_count - len(omitted_paths)),
+        "omitted_digest": audit.omitted_digest,
+        "reasons": reasons,
+    }
+
+
+def _protected_paths_scalars_ok(report: dict[str, Any]) -> bool:
+    counts = (
+        "requested",
+        "effective",
+        "omitted",
+        "invalid",
+        "omitted_truncated",
+        "limit",
+        "glob_limit",
+    )
+    if not all(_is_count(report.get(k)) and report[k] >= 0 for k in counts):
+        return False
+    return (
+        isinstance(report.get("complete"), bool)
+        and MIN_PROTECTED_PATHS_LIMIT <= report["limit"] <= MAX_PROTECTED_PATHS_LIMIT
+        and 1 <= report["glob_limit"] <= MAX_PROTECTED_GLOBS
+    )
+
+
+def _protected_paths_nullable_ok(report: dict[str, Any]) -> bool:
+    if "manifest_file" not in report or "omitted_digest" not in report:
+        return False
+    manifest = report["manifest_file"]
+    digest = report["omitted_digest"]
+    if _clean_path(manifest, limit=MAX_MANIFEST_PATH) != manifest:
+        return False
+    return digest is None or (
+        isinstance(digest, str) and bool(_DIGEST_RE.fullmatch(digest))
+    )
+
+
+def _omitted_path_ok(path: Any) -> bool:
+    if not isinstance(path, str) or len(path) > MAX_PATH:
+        return False
+    if re.search(r"[\ud800-\udfff]", path):
+        return False
+    # An inline pattern can start with a space after removing its "./" prefix.
+    return (
+        normalize_protected_entry(path, allow_globs=False) == path
+        or normalize_protected_entry("./" + path, allow_globs=True) == path
+    )
+
+
+def _protected_paths_lists_ok(report: dict[str, Any]) -> bool:
+    paths = report.get("omitted_paths")
+    reasons = report.get("reasons")
+    return (
+        isinstance(paths, list)
+        and len(paths) <= MAX_OMITTED_PATHS_IN_RECEIPT
+        and all(_omitted_path_ok(path) for path in paths)
+        and isinstance(reasons, list)
+        and len(reasons) <= MAX_PROTECTED_REASONS
+        and all(
+            isinstance(reason, str)
+            and reason
+            and _clean_text(reason, MAX_MESSAGE) == reason
+            for reason in reasons
+        )
+    )
+
+
+def _omitted_sample_error(report: dict[str, Any]) -> str | None:
+    omitted = report["omitted"]
+    paths, truncated = report["omitted_paths"], report["omitted_truncated"]
+    if len(paths) + truncated != omitted:
+        return "protected_paths omitted counts do not match its omitted_paths"
+    if bool(omitted) != (report["omitted_digest"] is not None):
+        return "protected_paths omitted_digest does not match omitted count"
+    if not truncated and omitted_paths_digest(paths) != report["omitted_digest"]:
+        return "protected_paths omitted_digest does not match its omitted_paths"
+    return None
+
+
+def _protected_paths_invariant_error(report: dict[str, Any]) -> str | None:
+    omitted = report["omitted"]
+    if report["effective"] + omitted != report["requested"]:
+        return "protected_paths counts do not add up"
+    if report["effective"] > report["limit"]:
+        return "protected_paths effective count exceeds the limit"
+    if report["complete"] and (omitted or report["invalid"] or report["reasons"]):
+        return "protected_paths claims complete despite omitted paths or errors"
+    return _omitted_sample_error(report)
+
+
+def _protected_gate_error(report: dict[str, Any], gate: dict[str, Any]) -> str | None:
+    if gate.get("status") == "pass" and not report["complete"]:
+        return "protected_paths is incomplete while gate_tampering passed"
+    evidence = gate.get("evidence")
+    if not isinstance(evidence, dict):
+        return None
+    fields = ("requested", "effective", "omitted", "invalid", "complete", "limit")
+    expected = {f"protected_paths_{key}": report[key] for key in fields}
+    expected["protected_paths"] = report["effective"]
+    manifest = report["manifest_file"]
+    expected["protected_paths_file"] = (
+        _clean_text(manifest[:MAX_EVIDENCE_TEXT], MAX_EVIDENCE_TEXT)
+        if manifest else None
+    )
+    for key, expected_value in expected.items():
+        if key not in evidence:
+            continue
+        value = evidence[key]
+        if type(value) is not type(expected_value) or value != expected_value:
+            return f"gate_tampering evidence {key} disagrees with protected_paths"
+    return None
+
+
+def _protected_paths_problems(report: Any, checks: list[Any]) -> list[str]:
+    if not (
+        isinstance(report, dict)
+        and _protected_paths_scalars_ok(report)
+        and _protected_paths_nullable_ok(report)
+        and _protected_paths_lists_ok(report)
+    ):
+        return ["protected_paths is malformed"]
+    if error := _protected_paths_invariant_error(report):
+        return [error]
+    for check in checks:
+        if not isinstance(check, dict) or check.get("id") != "gate_tampering":
+            continue
+        if error := _protected_gate_error(report, check):
+            return [error]
+    return []
 
 
 _TYPE_ORIGINS = ("introduced", "preexisting", "unclassified")
@@ -510,6 +674,8 @@ def validate_receipt(receipt: Any) -> list[str]:
         problems += _failure_origins_problems(receipt["failure_origins"])
     if "type_check" in receipt:
         problems += _type_check_problems(receipt["type_check"])
+    if "protected_paths" in receipt:
+        problems += _protected_paths_problems(receipt["protected_paths"], checks)
     unverified = receipt.get("unverified", [])
     if not isinstance(unverified, list) or len(unverified) > MAX_UNVERIFIED:
         problems.append("unverified is malformed")
@@ -602,8 +768,8 @@ def _clean_text(value: Any, limit: int) -> str:
     return text
 
 
-def _clean_path(value: Any) -> str | None:
-    if not isinstance(value, str) or not value or len(value) > MAX_PATH:
+def _clean_path(value: Any, *, limit: int = MAX_PATH) -> str | None:
+    if not isinstance(value, str) or not value or len(value) > limit:
         return None
     if value.startswith(("/", "~")) or "\\" in value or re.match(r"^[A-Za-z]:", value):
         return None
@@ -1018,8 +1184,8 @@ def _fix(
     Extra lines after the first are an example to copy."""
     status, check_id = check.get("status"), check["id"]
     branch = base_ref or "the base branch"
-    if check_id == "tests_pass" and status == "incomplete":
-        return _test_command_fix(check, branch, test_setup)
+    if status == "incomplete":
+        return _incomplete_fix(check, receipt, branch, test_setup)
     if status != "fail":
         return None
     if check_id == "tests_pass" and _all_preexisting(receipt):
@@ -1031,6 +1197,50 @@ def _fix(
     if check_id == "test_tampering":
         return _tampering_fix(check)
     return FIXES.get(check_id)
+
+
+def _incomplete_fix(
+    check: dict[str, Any],
+    receipt: dict[str, Any],
+    branch: str,
+    test_setup: RunnerSetup | None,
+) -> str | None:
+    if check["id"] == "tests_pass":
+        return _test_command_fix(check, branch, test_setup)
+    if check["id"] != "gate_tampering":
+        return None
+    report = receipt.get("protected_paths")
+    if (
+        not isinstance(report, dict)
+        or not _protected_paths_scalars_ok(report)
+        or report["complete"]
+    ):
+        return None
+    if not report["omitted"]:
+        return (
+            f"Fix the protected-path settings or manifest on {branch} and commit "
+            "it there first so Skylos can evaluate every requested protection."
+        )
+    return _protected_limit_fix(report, branch)
+
+
+def _protected_limit_fix(report: dict[str, Any], branch: str) -> str:
+    steps = []
+    if report["requested"] > report["limit"]:
+        if report["requested"] <= MAX_PROTECTED_PATHS_LIMIT:
+            steps.append(
+                f"Raise max_protected_paths to at least {report['requested']}."
+            )
+        else:
+            steps.append(
+                f"Reduce the combined list to at most {MAX_PROTECTED_PATHS_LIMIT} paths."
+            )
+    if report["effective"] >= report["glob_limit"]:
+        steps.append(
+            f"Keep at most {report['glob_limit']} globs. Use protected_paths_file "
+            "for literal paths. They still count toward the total."
+        )
+    return " ".join([*steps, f"Commit the settings on {branch} first."])
 
 
 def _all_preexisting(receipt: dict[str, Any]) -> bool:

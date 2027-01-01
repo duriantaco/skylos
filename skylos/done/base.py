@@ -17,11 +17,14 @@ import stat
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from skylos.core.git_context import GitContext
 from skylos.core.git_safety import read_only_git_command
 from skylos.core.safe_cache_io import read_project_text_no_symlink, strip_utf8_bom
+
+if TYPE_CHECKING:
+    from skylos.done.config import DoneConfig
 
 MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_DIFF_BYTES = 32 * 1024 * 1024
@@ -237,6 +240,9 @@ class Comparison:
     _index_owner: Any = field(default=None, repr=False)
     # The --base ref as given (e.g. origin/main), for messages only.
     base_ref: str | None = field(default=None, repr=False)
+    _session_config: tuple[str, DoneConfig] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     # -- file contents ---------------------------------------------------
 
