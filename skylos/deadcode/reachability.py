@@ -767,6 +767,7 @@ def analyze_python_reachability(
     *,
     module_names: Mapping[str | Path, str] | None = None,
     ignored_load_sites: Iterable[tuple[Path, int, int]] = (),
+    display_sites: Iterable[tuple[Path, int, int]] = (),
 ) -> PythonReachabilityReport:
     """Resolve function groups using analyzer identities or Definition metadata.
 
@@ -800,6 +801,7 @@ def analyze_python_reachability(
             report.index, module, module.tree.body, module.bindings
         )
     ignored_by_module: dict[Path, set[tuple[int, int]]] = defaultdict(set)
+    displays = frozenset(display_sites)
     for path, line, column in ignored_load_sites:
         ignored_by_module[path].add((line, column))
     for module in report.index.modules.values():
@@ -808,6 +810,7 @@ def analyze_python_reachability(
             report.graph,
             module,
             ignored_load_sites=ignored_by_module.get(module.path, ()),
+            display_sites=displays,
         ).visit(module.tree)
     identities = {id(definition): key for key, definition in definitions.items()}
     for target, caller in dispatch_edges:

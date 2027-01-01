@@ -356,6 +356,7 @@ class SourceVisitor(ast.NodeVisitor):
         module: ModuleInfo,
         *,
         ignored_load_sites=frozenset(),
+        display_sites=frozenset(),
     ) -> None:
         self.index = index
         self.graph = graph
@@ -366,6 +367,7 @@ class SourceVisitor(ast.NodeVisitor):
         self.proven_context = True
         self.outside_consumer = False
         self.ignored_load_sites = ignored_load_sites
+        self.display_sites = display_sites
         self.attribute_names = self._attribute_assignments(module.tree.body, {})
         self._external_containers: set[ast.AST] = set()
         self._reads_docstrings = _module_reads_docstrings(module.tree)
@@ -376,11 +378,15 @@ class SourceVisitor(ast.NodeVisitor):
         )
 
     def _protect_binding(
-        self, binding: Binding | None, *, retain_class: bool = False
+        self,
+        binding: Binding | None,
+        *,
+        retain_class: bool = False,
+        display_only: bool = False,
     ) -> None:
         targets = self.index.escaped_symbols(binding)
         self.graph.protect(targets, self.owner)
-        if self.outside_consumer:
+        if self.outside_consumer and not display_only:
             self.graph.spelled_targets.update(targets)
         if binding and (
             binding[0] == "instance" or (binding[0] == CLASS_BINDING and retain_class)
@@ -440,7 +446,21 @@ class SourceVisitor(ast.NodeVisitor):
                     self.graph.external_container_members.update(
                         self.index.escaped_symbols(binding)
                     )
-                self._protect_binding(binding, retain_class=retain_class)
+                # Restrict only the actual display argument. Constructor
+                # arguments and other uses keep their normal escape evidence.
+                display_only = (
+                    bool(self.display_sites)
+                    and part is expression
+                    and (
+                        self.module.path,
+                        getattr(part, "lineno", None),
+                        getattr(part, "col_offset", None),
+                    )
+                    in self.display_sites
+                )
+                self._protect_binding(
+                    binding, retain_class=retain_class, display_only=display_only
+                )
             if isinstance(part, ast.Call):
                 # Calling a method does not by itself pass its receiver as the
                 # returned value. Its body records any actual receiver return.

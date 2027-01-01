@@ -5380,11 +5380,17 @@ class Skylos:
                 return
             from skylos.deadcode.reachability import analyze_python_reachability
 
+            liveness = getattr(self, "_dead_code_liveness_report", None)
             report = analyze_python_reachability(
                 self.defs,
                 files,
                 self._project_root,
                 module_names=module_names,
+                display_sites={
+                    hook.display_site
+                    for hook, _ in getattr(liveness, "ipython_hooks", ())
+                    if hook.display_site is not None
+                },
                 ignored_load_sites=getattr(
                     getattr(self, "_fastapi_liveness_report", None),
                     "registration_argument_sites",
@@ -5660,6 +5666,25 @@ class Skylos:
             if os.getenv("SKYLOS_DEBUG"):
                 logger.error(traceback.format_exc())
 
+    def _restore_protocol_reads(self, reached: set[int]) -> None:
+        """Restore data reads removed before their protocol callback became live."""
+        killed = self._transitive_dead_kills
+        key_for_caller = self._transitive_dead_caller_key
+        for key in list(killed):
+            defn = self.defs.get(key)
+            if defn is None or defn.type != "variable" or defn.references:
+                continue
+            if not _is_python_source_file(defn.filename):
+                continue
+            counts = self._collect_explicit_called_by_counts(defn, key_for_caller)
+            readers = (
+                counts.keys()
+                if counts is not None
+                else self._resolved_callers_for_def(defn, key_for_caller)
+            )
+            if any(id(self.defs[reader]) in reached for reader in readers):
+                defn.references = killed.pop(key)
+
     def _apply_external_protocol_liveness(self, files):
         report = getattr(self, "_dead_code_liveness_report", None)
         if report is None:
@@ -5667,9 +5692,11 @@ class Skylos:
         try:
             from skylos.deadcode.liveness import apply_external_protocol_liveness
 
-            apply_external_protocol_liveness(
+            reached = apply_external_protocol_liveness(
                 self.defs, self._project_root, files, report
             )
+            if reached:
+                self._restore_protocol_reads(reached)
         except Exception:
             if os.getenv("SKYLOS_DEBUG"):
                 logger.error(traceback.format_exc())
