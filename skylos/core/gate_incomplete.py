@@ -106,6 +106,7 @@ class IncompleteReason:
     text: str
     details: tuple[str, ...] = ()
     hint: str | None = None
+    code: str | None = None
 
 
 # Coverage gaps: one file (or one language's files) was not analysed, or grep
@@ -359,11 +360,14 @@ def coverage_record(coverage):
 
 
 def reason_record(reason):
-    return {
+    record = {
         "message": reason.text,
         "details": list(reason.details),
         "hint": reason.hint,
     }
+    if reason.code is not None:
+        record["code"] = reason.code
+    return record
 
 
 def _safe_len(value):
@@ -606,6 +610,7 @@ def _blocking_dependency_registry_reason(summary):
         f"Dependency existence check incomplete: {detail_text}",
         details,
         DEPENDENCY_REGISTRY_HINT,
+        code="dependency_registry_unreachable",
     )
 
 

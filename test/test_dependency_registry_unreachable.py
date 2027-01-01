@@ -6,7 +6,6 @@ import http.client
 import json
 import sys
 import urllib.error
-from pathlib import Path
 
 from skylos import cli
 from skylos.commands.verify_cmd import run_verify_command
@@ -222,6 +221,11 @@ def test_cli_ai_defects_gate_exits_2_when_pypi_unreachable_and_1_when_reachable(
     assert blocked_data["gate"]["verdict"] == "incomplete"
     assert blocked_data["gate"]["passed"] is False
     assert any("PyPI" in reason for reason in blocked_data["gate"]["reasons"])
+    coverage = blocked_data["analysis_summary"]["analysis_coverage"]
+    assert coverage["exit_blocking"] is True
+    assert [reason["code"] for reason in coverage["blocking_reasons"]] == [
+        "dependency_registry_unreachable"
+    ]
     assert blocked_data["analysis_summary"]["dependency_imports"] == {
         "unverified_import_count": 1,
         "unverified_imports": ["github_repo_metadata_fetcher"],

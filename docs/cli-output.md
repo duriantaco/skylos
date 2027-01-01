@@ -447,6 +447,13 @@ confirmed edit fails.
 `2`). `exit_blocking` reflects this run's flags, so `--strict` turns a
 `partial` result into `incomplete`.
 
+When `--ai-defects` cannot reach PyPI, npm or the Go module proxy, the
+corresponding entry in `blocking_reasons` has the machine-readable code
+`dependency_registry_unreachable`. The scan exits `2` even without `--gate`.
+`analysis_summary.dependency_imports` lists the affected registries and the
+number of unverified dependencies. Check every blocking reason. Other
+failures can occur in the same scan and may have no `code` field.
+
 Malformed or unreadable GitHub Actions YAML always produces incomplete
 analysis: GitHub could still run a workflow Skylos cannot read, so its
 security checks are never skipped with a warning.
