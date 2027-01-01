@@ -16,6 +16,7 @@ from skylos.deadcode.external_protocols import (
     _instance_masks_method,
     find_external_protocol_callbacks,
 )
+from skylos.deadcode.public_api import _all_info, _is_public_module
 from skylos.deadcode.signature_contracts import _mark_contract_parameter
 
 _FORMATS = {
@@ -125,14 +126,17 @@ def _bound_parameters(method, name, binding):
     return supplied
 
 
-def _binding_kind(method, members, context):
+def _binding_kind(method, members, context, *, accessor=False):
     if not method.decorator_list:
         return "instance"
     if len(method.decorator_list) == 1:
         decorator = method.decorator_list[0]
         if (
             isinstance(decorator, ast.Name)
-            and decorator.id in {"staticmethod", "classmethod"}
+            and (
+                decorator.id in {"staticmethod", "classmethod"}
+                or (accessor and decorator.id == "property")
+            )
             and decorator.id not in members
             and decorator.id not in context
         ):
@@ -172,12 +176,21 @@ class _Hook:
     display_site: tuple[Path, int, int] | None = None
 
 
+def _direct_return(method):
+    body = method.body
+    if not isinstance(body[-1], ast.Return):
+        return None
+    if len(body) == 1 or (len(body) == 2 and ast.get_docstring(method) is not None):
+        return body[-1]
+    return None
+
+
 def _bundle_formats(method):
     """A directly returned bundle takes precedence for its own MIME keys."""
-    body = method.body[1:] if ast.get_docstring(method) is not None else method.body
-    if len(body) != 1 or not isinstance(body[0], ast.Return):
+    statement = _direct_return(method)
+    if statement is None:
         return None
-    result = body[0].value
+    result = statement.value
     if isinstance(result, ast.Tuple) and len(result.elts) == 2:
         result = result.elts[0]
     if result is None or (isinstance(result, ast.Constant) and result.value is None):
@@ -258,8 +271,12 @@ class _IPython(_Collector):
                 key = id(hook.method), id(caller), hook.name, hook.display_site
                 self.found[key] = hook, caller, cls
 
-    def _hooks(self, cls, names):
+    def _hooks(self, cls, names, *, exported=False):
         owners = [c for c in self._mro(cls) or () if isinstance(c, ast.ClassDef)]
+        # An unresolved base or metaclass prevents proof of a concrete call.
+        # A local declaration can still be part of the exported object's API.
+        if exported and not owners and cls not in self.invalid_classes:
+            owners = [cls]
         if any("__new__" in _bindings_in(c.body).names for c in owners):
             return [], False
         hooks = {}
@@ -287,16 +304,121 @@ class _IPython(_Collector):
         return _dispatch(hooks, complete)
 
 
+def _accessor_constructor(method, binding):
+    """Resolve a direct constructor call only when its name comes from the module."""
+    statement = _direct_return(method)
+    if statement is None or not isinstance(statement.value, ast.Call):
+        return None
+    callee = statement.value.func
+    if not isinstance(callee, ast.Name) or _bindings_in(method.body).names:
+        return None
+    args = method.args
+    if binding != "staticmethod" and not (args.posonlyargs or args.args or args.vararg):
+        return None
+    if (
+        binding == "property"
+        and _bound_parameters(method, method.name, binding) is None
+    ):
+        return None
+    parameters = (
+        *args.posonlyargs,
+        *args.args,
+        *args.kwonlyargs,
+        args.vararg,
+        args.kwarg,
+    )
+    if any(arg and arg.arg == callee.id for arg in parameters):
+        return None
+    return callee.id
+
+
+def _returned_instances(cls, provider, bindings):
+    """A public accessor can expose an object whose class is not exported."""
+    members = _members(cls)
+    for name, method in members.items():
+        if name.startswith("_") or not isinstance(method, ast.FunctionDef):
+            continue
+        binding = _binding_kind(
+            method, members, provider.class_contexts[cls], accessor=True
+        )
+        if binding is None:
+            continue
+        target = bindings.get(_accessor_constructor(method, binding))
+        if isinstance(target, ast.ClassDef) and not _instance_masks_method(cls, name):
+            yield target
+
+
+def _export_hooks(imports, prepared, public):
+    """Exported instances may be formatted in notebooks outside the scan."""
+    exposed = {
+        cls
+        for _, provider in prepared
+        for name in public.get(provider.path, ())
+        if (cls := imports.exports.get(f"{provider.module_name}.{name}")) is not None
+    }
+    returned = set()
+    for module, provider in prepared:
+        owners = [
+            node
+            for node in module.tree.body
+            if node in exposed and node not in imports.invalid_classes
+        ]
+        if not owners:
+            continue
+        bindings: dict[str, object] = {}
+        provider._suite(module.tree.body, {}, None, bindings, {}, False)
+        for cls in owners:
+            returned.update(_returned_instances(cls, provider, bindings))
+    hooks = {}
+    for cls in exposed | returned:
+        if cls in imports.invalid_classes:
+            continue
+        provider = imports.owners[cls]
+        candidates, _ = provider._hooks(cls, _INTERACTIVE, exported=True)
+        for hook in candidates:
+            hooks[id(hook.method), hook.name] = hook
+    return sorted(hooks.values(), key=lambda hook: (hook.method.name, hook.name))
+
+
 def ipython_callbacks(definitions, parsed, root):
     if not any(d.simple_name in _INTERACTIVE for d in definitions.values()):
-        return []
-    return find_external_protocol_callbacks(
-        definitions, parsed, root, collector_type=_IPython
+        return [], []
+    public = {}
+    for module in parsed:
+        _, names = _all_info(module.tree)
+        if names and _is_public_module(module.path, root):
+            public[module.path.resolve()] = names
+    exports: list[_Hook] = []
+
+    def inspect_exports(imports, prepared):
+        exports.extend(_export_hooks(imports, prepared, public))
+
+    callbacks = find_external_protocol_callbacks(
+        definitions,
+        parsed,
+        root,
+        collector_type=_IPython,
+        inspect_exports=inspect_exports if public else None,
     )
+    return callbacks, exports
 
 
 def mark_hook_bindings(definitions, hooks, reached, survivors):
     """An unused caller cannot establish a signature or an alias contract."""
+    if not hooks:
+        return
+    live = survivors | reached
+    mark_protocol_parameters(
+        definitions,
+        [
+            hook
+            for hook, caller in hooks
+            if id(hook.method) in reached and (caller is None or id(caller) in live)
+        ],
+    )
+
+
+def mark_protocol_parameters(definitions, hooks, *, reason="external_protocol"):
     if not hooks:
         return
     bindings = {
@@ -304,11 +426,8 @@ def mark_hook_bindings(definitions, hooks, reached, survivors):
         for d in definitions.values()
         if d.type in {"parameter", "variable"}
     }
-    live = survivors | reached
-    for hook, caller in hooks:
+    for hook in hooks:
         method = hook.method
-        if id(method) not in reached or (caller is not None and id(caller) not in live):
-            continue
         for name in hook.parameters:
             param = bindings.get((method.filename, f"{method.name}.{name}"))
             if param is not None:
@@ -318,4 +437,4 @@ def mark_hook_bindings(definitions, hooks, reached, survivors):
             alias = bindings.get((method.filename, f"{owner}.{hook.name}"))
             if alias is not None:
                 alias.references = max(1, alias.references)
-                alias.heuristic_refs["dead_code_liveness:external_protocol"] = 1.0
+                alias.heuristic_refs[f"dead_code_liveness:{reason}"] = 1.0

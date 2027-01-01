@@ -559,6 +559,7 @@ def find_external_protocol_callbacks(
     root,
     *,
     collector_type=_Collector,
+    inspect_exports=None,
 ):
     """Return (method, caller) edges; None means actual module-level execution."""
     library = collector_type.library
@@ -592,7 +593,7 @@ def find_external_protocol_callbacks(
             for node in ast.walk(module.tree)
         )
     ]
-    if not active:
+    if not active and inspect_exports is None:
         return []
     by_file = defaultdict(list)
     for definition in definitions.values():
@@ -662,6 +663,8 @@ def find_external_protocol_callbacks(
     for module in active:
         collector = collectors[module.path.resolve()]
         collector._scope(module.tree.body, {}, None)
+    if inspect_exports is not None:
+        inspect_exports(imports, prepared)
     found = {}
     for collector in collectors.values():
         for key, (method, caller, client) in collector.found.items():
