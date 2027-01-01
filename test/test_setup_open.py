@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from io import StringIO
@@ -166,6 +167,41 @@ def test_setup_writes_agent_steps_mcp_and_ci_then_is_idempotent(repo):
     assert "CLAUDE.md, AGENTS.md: up to date" in output
     assert ".mcp.json: Skylos tools already connected" in output
     assert "skylos.yml: up to date" in output
+
+
+def test_setup_lists_tracked_agent_file_without_running_clean_filter(repo):
+    agent_file = repo / "CLAUDE.md"
+    # A same-size edit forces Git to compare content instead of just file size.
+    agent_file.write_text(setup_cmd.agent_block("prev"), encoding="utf-8")
+    os.utime(agent_file, (1_700_000_000, 1_700_000_000))
+    _git(repo, "add", "CLAUDE.md")
+    _git(repo, "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "agent")
+    _git(repo, "config", "filter.docs.clean", "touch .git/clean-ran && cat")
+    attributes = repo / ".git/info/attributes"
+    attributes.parent.mkdir(exist_ok=True)
+    attributes.write_text("CLAUDE.md filter=docs\n", encoding="utf-8")
+
+    code, output = _run(repo, "--no-ci", "--no-codex")
+
+    assert not (repo / ".git/clean-ran").exists()
+    assert code == 0, output
+    assert agent_file.read_text(encoding="utf-8") == setup_cmd.agent_block("main")
+    assert "Commit CLAUDE.md" in output
+
+
+def test_setup_ignores_ambient_git_directory(repo, monkeypatch):
+    monkeypatch.setenv("GIT_DIR", str(repo / "missing"))
+
+    assert setup_cmd.repo_root(str(repo)) == repo.resolve()
+
+
+def test_setup_skips_worktree_reads_when_filters_cannot_be_guarded(repo):
+    (repo / "CLAUDE.md").write_text("# Shop\n", encoding="utf-8")
+    _git(repo, "config", "filter.bad=name.clean", "cat")
+
+    assert setup_cmd.repo_root(str(repo)) == repo.resolve()
+    assert setup_cmd._changed_files(repo) == []
+    assert setup_cmd._git(repo, "hash-object", "CLAUDE.md") == ""
 
 
 def test_setup_replaces_only_its_own_block_and_respects_agents_import(repo):
