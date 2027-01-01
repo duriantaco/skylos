@@ -2014,20 +2014,7 @@ def _run_scan_command(
             json_result.pop("provenance_status", None)
             if _skip_provenance and json_result.get("provenance") is None:
                 json_result.pop("provenance", None)
-            light_result = {
-                k: v
-                for k, v in json_result.items()
-                if k not in _CI_JSON_OMITTED_TOP_LEVEL_KEYS
-            }
-            normalized_light = json.loads(json.dumps(light_result))
-            json_output_result = {
-                k: (
-                    json_result[k]
-                    if k in _CI_JSON_OMITTED_TOP_LEVEL_KEYS
-                    else normalized_light[k]
-                )
-                for k in json_result
-            }
+            json_output_result = json.loads(json.dumps(json_result))
             if display_filters:
                 json_output_result = _apply_display_filters(
                     json_output_result, **display_filters

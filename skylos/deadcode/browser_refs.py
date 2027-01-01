@@ -338,7 +338,9 @@ def collect_browser_event_handler_refs(
 
     # Python strings count only in JavaScript-consuming positions, and only
     # for classic scripts that the project actually loads into a page.
-    if not scanned_scripts:
+    if not scanned_scripts or not any(
+        Path(path).suffix.lower() in _PYTHON_SOURCE_SUFFIXES for path in source_files
+    ):
         return refs
     classic_scripts: set[Path] = set()
     classic_script_globals: dict[Path, set[str]] = {}
@@ -355,19 +357,16 @@ def collect_browser_event_handler_refs(
     if not classic_scripts:
         return refs
     names, patterns = _python_string_browser_names(root, source_files, source_cache)
-    project_index = None
-    if any(
-        Path(path).suffix.lower() in _PYTHON_SOURCE_SUFFIXES for path in source_files
-    ):
-        from skylos.deadcode.python_browser_effects import project_browser_names
-        from skylos.deadcode.python_project_sources import (
-            shared_project_source_index,
-        )
+    from skylos.deadcode.python_browser_effects import (
+        project_browser_names,
+        project_script_entry_files,
+    )
+    from skylos.deadcode.python_project_sources import shared_project_source_index
 
-        project_index = shared_project_source_index(root, source_files)
-        project_names, project_patterns = project_browser_names(project_index)
-        names.update(project_names)
-        patterns.update(project_patterns)
+    project_index = shared_project_source_index(root, source_files)
+    project_names, project_patterns = project_browser_names(project_index)
+    names.update(project_names)
+    patterns.update(project_patterns)
     if names or patterns:
         loaded_scripts = _python_loaded_classic_scripts(
             root,
@@ -377,15 +376,9 @@ def collect_browser_event_handler_refs(
             static_asset_index,
             template_files,
         )
-        if project_index is not None:
-            from skylos.deadcode.python_browser_effects import (
-                project_script_entry_files,
-            )
-
-            loaded_scripts.update(
-                project_script_entry_files(project_index, classic_only=True)
-                & classic_scripts
-            )
+        loaded_scripts.update(
+            project_script_entry_files(project_index, classic_only=True) & classic_scripts
+        )
         globals_by_name: dict[str, list[Path]] = {}
         for script_file in sorted(loaded_scripts):
             for name in classic_script_globals.get(script_file, ()):
@@ -538,7 +531,7 @@ def _may_contain_browser_html(text: str) -> bool:
 
 
 def _html_templates_by_scope(tree: ast.Module) -> dict[int, list[str]]:
-    """Collect browser-HTML string templates per top-level scope before proof setup."""
+    """Keep decoded markup and dynamic templates whose contents are unknown."""
     scopes: list[ast.AST] = [tree]
     for stmt in tree.body:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -548,7 +541,7 @@ def _html_templates_by_scope(tree: ast.Module) -> dict[int, list[str]]:
         matched = [
             template
             for template in _python_string_templates(scope)
-            if _may_contain_browser_html(template)
+            if _PLACEHOLDER in template or _may_contain_browser_html(template)
         ]
         if matched:
             by_scope[id(scope)] = matched
@@ -565,7 +558,7 @@ def _python_string_browser_names(
         if file_path.suffix.lower() not in _PYTHON_SOURCE_SUFFIXES:
             continue
         source = _read_text(root, file_path, source_cache)
-        if not source or "<" not in source:
+        if not source or ("'" not in source and '"' not in source):
             continue
         cached_source, tree = load_python_module(file_path, MODE_STRICT)
         if cached_source != source or tree is None:

@@ -30,6 +30,10 @@ def _owner_of(qualified_name: str) -> str:
 
 class ImplicitRefTracker:
     def __init__(self):
+        self.reset()
+
+    def reset(self) -> None:
+        """Start a scan with fresh references and matching lookup indexes."""
         self.known_refs = set()
         self.known_qualified_refs = set()
         self.pattern_refs = []
@@ -219,32 +223,7 @@ class ImplicitRefTracker:
         The parent merges each returned tracker, so a worker only needs what
         the current file adds; carrying earlier files would re-send them.
         """
-        self.known_refs = set()
-        self.known_qualified_refs = set()
-        self.pattern_refs = []
-        self._compiled_patterns = []
-        self._compiled_pattern_keys = set()
-        self._class_pattern_keys = set()
-        self._pattern_index_len = -1
-        self._global_patterns = []
-        self._module_patterns = {}
-        self.f_string_patterns = {}
-        self.coverage_hits = set()
-        self.covered_files_lines = {}
-        self.traced_calls = set()
-        self.traced_by_file = {}
-        self._traced_by_basename = {}
-        self._coverage_by_basename = {}
-        self._class_patterns = []
-        self._subclasses_of = {}
-        self.reflective_params = {}
-        self.module_call_args = set()
-        self.reflected_modules = set()
-        self.discovered_subclass_bases = set()
-        self.class_member_strings = set()
-        self.opaque_member_lookup = False
-        self._class_exact_names = {}
-        self._class_exact_allowed = {}
+        self.reset()
 
     def reset_dynamic_refs(self) -> None:
         self._class_patterns.clear()

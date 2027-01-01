@@ -740,6 +740,8 @@ def _check_non_library_path(def_obj, analyzer, cfg):
             analyzer._non_library_dir_cache = cache
         except AttributeError:
             cache = None
+    elif not isinstance(cache, dict):
+        cache = None
     fname = str(def_obj.filename)
     cache_key = (fname, getattr(analyzer, "_project_root", None), repr(extra_dirs))
     if cache is not None and cache_key in cache:
@@ -2204,7 +2206,12 @@ def _abstract_method_name_set(analyzer):
     if not abstract_methods:
         return frozenset()
     cached = getattr(analyzer, "_global_abstract_method_names_cache", None)
-    if cached is not None and cached[0] is abstract_methods and cached[1] == len(abstract_methods):
+    if (
+        isinstance(cached, tuple)
+        and len(cached) == 3
+        and cached[0] is abstract_methods
+        and cached[1] == len(abstract_methods)
+    ):
         return cached[2]
     names = frozenset(
         name for methods in abstract_methods.values() for name in methods

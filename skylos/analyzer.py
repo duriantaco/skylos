@@ -7917,22 +7917,8 @@ class Skylos:
         self._module_names_by_file = modmap
 
         from skylos.analysis.implicit_refs import pattern_tracker
-        from skylos.analysis.implicit_refs import (
-            pattern_tracker as global_pattern_tracker,
-        )
 
-        global_pattern_tracker.known_refs.clear()
-        global_pattern_tracker.known_qualified_refs.clear()
-        global_pattern_tracker._compiled_patterns.clear()
-        global_pattern_tracker.f_string_patterns.clear()
-        global_pattern_tracker.coverage_hits.clear()
-        global_pattern_tracker.covered_files_lines.clear()
-        global_pattern_tracker._coverage_by_basename.clear()
-        global_pattern_tracker.traced_calls.clear()
-        global_pattern_tracker.traced_by_file.clear()
-        global_pattern_tracker._traced_by_basename.clear()
-        global_pattern_tracker.pattern_refs.clear()
-        global_pattern_tracker.reset_dynamic_refs()
+        pattern_tracker.reset()
         from skylos.rules.danger.danger_fs.path_flow import reset_containment_proofs
 
         reset_containment_proofs()
@@ -7949,7 +7935,7 @@ class Skylos:
             entrypoint_references = extract_entrypoint_references(project_root)
             for qname in entrypoint_qnames(entrypoint_references):
                 pyproject_entrypoint_qnames.add(qname)
-                global_pattern_tracker.known_qualified_refs.add(qname)
+                pattern_tracker.known_qualified_refs.add(qname)
             self._entrypoint_target_qnames = set()
             for module_name, attribute in entrypoint_references:
                 pyproject_entrypoint_modules.add(module_name)
@@ -7960,7 +7946,7 @@ class Skylos:
 
         coverage_path = project_root / ".coverage"
         if coverage_path.exists():
-            if global_pattern_tracker.load_coverage(str(coverage_path)):
+            if pattern_tracker.load_coverage(str(coverage_path)):
                 logger.info(
                     f"Loaded coverage data ({len(pattern_tracker.coverage_hits)} lines)"
                 )
@@ -8249,7 +8235,7 @@ class Skylos:
                     pattern_trackers[mod] = pattern_tracker_obj
                     # A process-pool worker returns its own tracker; serial
                     # analysis already wrote into the global one.
-                    global_pattern_tracker.merge(pattern_tracker_obj)
+                    pattern_tracker.merge(pattern_tracker_obj)
 
                 if file_inferred_types:
                     all_inferred_types.update(file_inferred_types)

@@ -268,16 +268,16 @@ runs:
 
         # Build flags from analysis types
         FLAGS=""
-        if echo "$SKYLOS_ANALYSIS" | grep -q "security"; then
+        if [[ "$SKYLOS_ANALYSIS" == *security* ]]; then
           FLAGS="$FLAGS --danger"
         fi
-        if echo "$SKYLOS_ANALYSIS" | grep -q "quality"; then
+        if [[ "$SKYLOS_ANALYSIS" == *quality* ]]; then
           FLAGS="$FLAGS --quality"
         fi
-        if echo "$SKYLOS_ANALYSIS" | grep -q "ai-defects"; then
+        if [[ "$SKYLOS_ANALYSIS" == *ai-defects* ]]; then
           FLAGS="$FLAGS --ai-defects"
         fi
-        if echo "$SKYLOS_ANALYSIS" | grep -q "secrets"; then
+        if [[ "$SKYLOS_ANALYSIS" == *secrets* ]]; then
           FLAGS="$FLAGS --secrets"
         fi
         if [[ "$SKYLOS_ANALYSIS" =~ (^|[[:space:]])(dependency|dependencies|sca)($|[[:space:]]) ]]; then
@@ -333,16 +333,16 @@ runs:
           exit 0
         fi
         FLAGS=""
-        if echo "$SKYLOS_ANALYSIS" | grep -q "security"; then
+        if [[ "$SKYLOS_ANALYSIS" == *security* ]]; then
           FLAGS="$FLAGS --danger"
         fi
-        if echo "$SKYLOS_ANALYSIS" | grep -q "quality"; then
+        if [[ "$SKYLOS_ANALYSIS" == *quality* ]]; then
           FLAGS="$FLAGS --quality"
         fi
-        if echo "$SKYLOS_ANALYSIS" | grep -q "ai-defects"; then
+        if [[ "$SKYLOS_ANALYSIS" == *ai-defects* ]]; then
           FLAGS="$FLAGS --ai-defects"
         fi
-        if echo "$SKYLOS_ANALYSIS" | grep -q "secrets"; then
+        if [[ "$SKYLOS_ANALYSIS" == *secrets* ]]; then
           FLAGS="$FLAGS --secrets"
         fi
         if [[ "$SKYLOS_ANALYSIS" =~ (^|[[:space:]])(dependency|dependencies|sca)($|[[:space:]]) ]]; then

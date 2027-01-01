@@ -57,7 +57,6 @@ import string
 import warnings
 from pathlib import Path
 
-from skylos.constants import DEFAULT_EXCLUDE_FOLDERS
 from skylos.rules.danger.checked_annotations import CHOICE, SCALAR
 from skylos.rules.danger.route_parameter_types import route_parameter_types
 
@@ -74,9 +73,6 @@ _MAX_PROJECT_FILE_BYTES = 2_000_000
 _MAX_PROJECT_TOTAL_PY_BYTES = 64_000_000
 _MAX_NON_PY_FILES = 10_000
 _MAX_NON_PY_TOTAL_BYTES = 32_000_000
-_SKIP_WALK_DIRS = frozenset(
-    d for d in DEFAULT_EXCLUDE_FOLDERS if "*" not in d
-) | {"target", "site-packages", ".nox", ".ruff_cache"}
 
 
 class Config:
@@ -1121,7 +1117,6 @@ class Project:
                 dirnames[:] = sorted(
                     d for d in dirnames
                     if not d.startswith(".")
-                    and d not in _SKIP_WALK_DIRS
                     and not os.path.islink(os.path.join(dirpath, d))
                 )
                 for filename in sorted(filenames):
@@ -1230,7 +1225,7 @@ class Project:
             for dirpath, dirnames, filenames in os.walk(self.root, followlinks=False):
                 dirnames[:] = [
                     d for d in dirnames
-                    if d not in _SKIP_WALK_DIRS and not os.path.islink(os.path.join(dirpath, d))
+                    if not os.path.islink(os.path.join(dirpath, d))
                 ]
                 for name in (*dirnames, *filenames):
                     suffix = os.path.normcase(os.path.splitext(name)[1])
@@ -1587,7 +1582,7 @@ class Project:
         for dirpath, dirnames, filenames in os.walk(self.root, followlinks=False):
             dirnames[:] = sorted(
                 name for name in dirnames
-                if not name.startswith(".") and name not in _SKIP_WALK_DIRS
+                if not name.startswith(".")
                 and not os.path.islink(os.path.join(dirpath, name))
             )
             base = Path(dirpath)

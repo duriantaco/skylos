@@ -499,27 +499,7 @@ def _is_support_file(defn: Any) -> bool:
     return False
 
 
-_LIVENESS_SKIP_DIRS = frozenset(
-    {
-        ".git",
-        ".hg",
-        ".svn",
-        ".venv",
-        "venv",
-        "__pycache__",
-        "node_modules",
-        "dist",
-        "build",
-        "target",
-        ".next",
-        ".nuxt",
-        ".turbo",
-        ".mypy_cache",
-        ".pytest_cache",
-        ".tox",
-        "vendor",
-    }
-)
+_LIVENESS_SKIP_DIRS = frozenset({".git", ".venv", "venv", "__pycache__"})
 _MAX_DOC_WALK_ENTRIES = 50_000
 
 
@@ -541,8 +521,10 @@ def _walk_liveness_files(root: Path):
     if ignored.intersection(root.parts):
         return
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = [name for name in dirnames if name not in ignored and not (Path(dirpath) / name).is_symlink()]
         base = Path(dirpath)
+        dirnames[:] = [
+            name for name in dirnames if name not in ignored and not (base / name).is_symlink()
+        ]
         for filename in filenames:
             yield base / filename
 

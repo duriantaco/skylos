@@ -7,18 +7,8 @@ from collections import Counter
 from fnmatch import fnmatch
 from pathlib import Path
 
-from skylos.analysis.ast_cache import MODE_STRICT, load_python_source
 from skylos.deadcode.python_ast import parse_python_files
 from skylos.visitors.framework_aware import FRAMEWORK_DECORATORS
-
-_FASTAPI_SOURCE_TOKENS = (
-    "fastapi",
-    "starlette",
-    "FastAPI",
-    "APIRouter",
-    "Depends",
-    "Security",
-)
 
 
 def definition_site(definition, _resolved_cache=None):
@@ -97,52 +87,29 @@ def reconcile_fastapi_evidence(
     definitions, file_contexts, refs, files, root, *, closed_world=False
 ):
     """Keep declaration hints separate from actual execution and signatures."""
-    has_fastapi_flags = False
-    relevant = False
-    for _defs, _tests, flags, _file, _module, _config in file_contexts:
-        if (
+    relevant = any(
+        bool(
             {"fastapi", "starlette"}.intersection(
                 getattr(flags, "detected_frameworks", ())
             )
-            or getattr(flags, "dependency_injected_params", ())
-            or getattr(flags, "dependency_alias_names", ())
-        ):
-            has_fastapi_flags = True
-            relevant = True
-            break
-        if getattr(flags, "framework_decorated_lines", ()):
-            relevant = True
+        )
+        or getattr(flags, "dependency_injected_params", ())
+        or getattr(flags, "dependency_alias_names", ())
+        or getattr(flags, "framework_decorated_lines", ())
+        for _defs, _tests, flags, _file, _module, _config in file_contexts
+    )
     if not relevant:
         return None
     from skylos.deadcode.fastapi_dependency_proofs import collect_fastapi_dependencies
     from skylos.deadcode.fastapi_hook_proofs import collect_fastapi_hooks
     from skylos.deadcode.fastapi_liveness import (
         FastAPIAnalysisLimit,
-        FastAPILivenessReport,
         collect_fastapi_liveness,
     )
 
     python_files = [
         Path(file) for file in files if Path(file).suffix in {".py", ".pyi"}
     ]
-    if not has_fastapi_flags:
-        mentions_provider = False
-        for py_path in python_files:
-            source = load_python_source(py_path, MODE_STRICT)
-            if source is None or any(
-                token in source for token in _FASTAPI_SOURCE_TOKENS
-            ):
-                mentions_provider = True
-                break
-        if not mentions_provider:
-            for _defs, _test_flags, flags, file, _module, _config in file_contexts:
-                if Path(file).suffix not in {".py", ".pyi"}:
-                    continue
-                flags.fastapi_candidate_lines = set()
-                flags.fastapi_dependency_parameters = set()
-                flags.fastapi_callback_parameters = set()
-            return FastAPILivenessReport(complete=True)
-
     parsed = parse_python_files(python_files)
     report = collect_fastapi_liveness(
         definitions,

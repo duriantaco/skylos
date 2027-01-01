@@ -21,8 +21,9 @@ class ParsedPythonFile:
 
 
 def parsed_source(parsed: ParsedPythonFile) -> str | None:
-    if parsed.source is not None:
-        return parsed.source
+    source = getattr(parsed, "source", None)
+    if isinstance(source, str):
+        return source
     return load_python_source(parsed.path, MODE_STRICT)
 
 

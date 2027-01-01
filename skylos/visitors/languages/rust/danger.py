@@ -3109,8 +3109,7 @@ class _SecurityFlow(ValueFlow, ProjectTypes, _ScopeAttributes):
                 ):
                     dirnames[:] = sorted(
                         name for name in dirnames
-                        if name not in {".git", "target", "vendor", "node_modules"}
-                        and not os.path.islink(os.path.join(dirpath, name))
+                        if not os.path.islink(os.path.join(dirpath, name))
                     )
                     base = Path(dirpath)
                     for filename in sorted(filenames):
@@ -3128,19 +3127,18 @@ class _SecurityFlow(ValueFlow, ProjectTypes, _ScopeAttributes):
         if any(target is None for target in targets):
             self._child_words_cache["words"] = None
             return None
+        from skylos.core.safe_cache_io import read_text_no_symlink, source_file_max_bytes
+
         words = set()
         budget = _CHILD_MODULE_FILES
+        max_bytes = source_file_max_bytes()
         for file in self._iter_child_rust_files(targets):
             budget -= 1
             if file is None or budget < 0:
                 self._child_words_cache["words"] = None
                 return None
-            try:
-                if file.is_symlink() or file.stat().st_size > 2_000_000:
-                    self._child_words_cache["words"] = None
-                    return None
-                text = file.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
+            text = read_text_no_symlink(file, max_bytes=max_bytes, errors="ignore")
+            if text is None:
                 self._child_words_cache["words"] = None
                 return None
             words.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", text))
