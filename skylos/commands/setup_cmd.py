@@ -158,18 +158,25 @@ def _detect_newline(text: str) -> str:
     return match.group() if match else "\n"
 
 
+def _blank_line_separator(text: str, newline: str) -> str:
+    if not text.endswith(("\r", "\n")):
+        return newline * 2
+    end = -2 if text.endswith("\r\n") else -1
+    if text.endswith(("\r", "\n"), 0, end):
+        return ""
+    # An LF immediately after a bare CR completes the same line break.
+    if newline == "\n" and text.endswith("\r"):
+        return "\n\n"
+    return newline
+
+
 def _append(existing: str | None, block: str) -> str:
     if not existing:
         return block
     newline = _detect_newline(existing)
     if newline != "\n":
         block = block.replace("\n", newline)
-    separator = newline + newline
-    if existing.endswith(newline + newline):
-        separator = ""
-    elif existing.endswith(newline):
-        separator = newline
-    return existing + separator + block
+    return existing + _blank_line_separator(existing, newline) + block
 
 
 def merge_block(existing: str | None, block: str) -> str:
@@ -181,11 +188,9 @@ def merge_block(existing: str | None, block: str) -> str:
         newline = _detect_newline(existing)
         if newline != "\n":
             block = block.replace("\n", newline)
-        tail = existing[end + len(MARK_END):]
-        if tail.startswith("\r\n"):
-            tail = tail[2:]
-        elif tail.startswith("\n"):
-            tail = tail[1:]
+        tail = existing[end + len(MARK_END) :]
+        if tail.startswith(("\r", "\n")):
+            block = block.removesuffix(newline)
         return existing[:start] + block + tail
     return _append(existing, block)
 

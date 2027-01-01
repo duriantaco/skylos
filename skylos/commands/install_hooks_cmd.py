@@ -462,19 +462,21 @@ def probe_hook_support(command: Sequence[str]) -> str | None:
     return match.group(0) if match else ""
 
 
-def _detect_newline(text: str) -> str:
-    """The line ending that added text uses to match the file it joins."""
-    match = re.search(r"\r\n?|\n", text)
-    return match.group() if match else "\n"
+def _gitignore_patterns(text: str) -> set[str]:
+    # Git splits patterns at LF. A bare CR inside a pattern is literal.
+    return {
+        line.removesuffix("\r").rstrip(" ")
+        for line in text.removeprefix("\ufeff").split("\n")
+    }
 
 
 def _gitignore_block(text: str, missing: list[str]) -> str:
-    newline = _detect_newline(text)
-    return (
-        ("" if text.endswith(newline) or not text else newline)
-        + newline.join([GITIGNORE_HEADER, *missing])
-        + newline
-    )
+    match = re.search(r"\r?\n", text)
+    newline = match.group() if match else "\n"
+    separator = ""
+    if text and not text.endswith("\n"):
+        separator = "\n" if text.endswith("\r") else newline
+    return separator + newline.join([GITIGNORE_HEADER, *missing]) + newline
 
 
 def ensure_gitignored(project: Path) -> str | None:
@@ -490,7 +492,7 @@ def ensure_gitignored(project: Path) -> str | None:
         )
         if text is None:
             return f"Could not update {gitignore}; add {', '.join(GITIGNORE_ENTRIES)}."
-        present = {line.strip() for line in text.splitlines()}
+        present = _gitignore_patterns(text)
         missing = [entry for entry in GITIGNORE_ENTRIES if entry not in present]
         if not missing:
             return None
@@ -506,7 +508,7 @@ def ensure_gitignored(project: Path) -> str | None:
         if text is None:
             return f"Could not update {local}; add receipts/ to ignore local receipts."
         entries = [e.replace(".skylos/", "", 1) for e in GITIGNORE_ENTRIES]
-        present = {line.strip() for line in text.splitlines()}
+        present = _gitignore_patterns(text)
         missing = [entry for entry in entries if entry not in present]
         if not missing:
             return None
@@ -533,6 +535,7 @@ def _already_ignored(project: Path) -> bool:
         ".skylos/agent-session.lock",
         ".skylos/hook.log",
         ".skylos/receipts/latest.json",
+        ".skylos/agent-traces/x",
     ):
         try:
             proc = subprocess.run(

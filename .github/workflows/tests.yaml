@@ -52,11 +52,12 @@ jobs:
           .venv/Scripts/python.exe -m pytest -q
           test/test_cicd_review_comment_paths.py
 
-      - name: Verify init and whitelist edits preserve line endings on Windows
+      - name: Verify init, setup and whitelist preserve line endings on Windows
         shell: bash
         run: >-
           .venv/Scripts/python.exe -m pytest -q
           test/test_init_line_endings.py
+          test/test_setup_line_endings.py
           test/test_whitelist_line_endings.py
 
       - name: Verify TypeScript module resolution on Windows
