@@ -18,24 +18,50 @@ from skylos.deadcode.external_protocols import (
 )
 from skylos.deadcode.signature_contracts import _mark_contract_parameter
 
-_DISPLAY = frozenset(
-    {
-        "_ipython_display_",
-        "_repr_mimebundle_",
-        "_repr_pretty_",
-        "_repr_html_",
-        "_repr_javascript_",
-        "_repr_jpeg_",
-        "_repr_json_",
-        "_repr_latex_",
-        "_repr_markdown_",
-        "_repr_pdf_",
-        "_repr_png_",
-        "_repr_svg_",
-    }
-)
+_FORMATS = {
+    "_repr_pretty_": "text/plain",
+    "_repr_html_": "text/html",
+    "_repr_javascript_": "application/javascript",
+    "_repr_jpeg_": "image/jpeg",
+    "_repr_json_": "application/json",
+    "_repr_latex_": "text/latex",
+    "_repr_markdown_": "text/markdown",
+    "_repr_pdf_": "application/pdf",
+    "_repr_png_": "image/png",
+    "_repr_svg_": "image/svg+xml",
+}
+_BEFORE_FILTERS = frozenset({"_ipython_display_", "_repr_mimebundle_"})
+_DISPLAY = _BEFORE_FILTERS.union(_FORMATS)
 _INTERACTIVE = _DISPLAY | {"_ipython_key_completions_"}
-_DISPLAY_CALLS = {"IPython.display.display", "IPython.core.display_functions.display"}
+_DISPLAY_CALLS = frozenset(
+    {"IPython.display.display", "IPython.core.display_functions.display"}
+)
+
+
+def _mime_filter(node):
+    if node is None or (isinstance(node, ast.Constant) and node.value is None):
+        return frozenset()
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)) and all(
+        isinstance(item, ast.Constant) and isinstance(item.value, str)
+        for item in node.elts
+    ):
+        return frozenset(item.value for item in node.elts)
+    return None
+
+
+def _display_names(options):
+    raw = options.get("raw")
+    if raw is not None and (not isinstance(raw, ast.Constant) or raw.value):
+        return None
+    include = _mime_filter(options.get("include"))
+    exclude = _mime_filter(options.get("exclude"))
+    if include is None or exclude is None:
+        return None
+    return _BEFORE_FILTERS.union(
+        name
+        for name, mime in _FORMATS.items()
+        if (not include or mime in include) and mime not in exclude
+    )
 
 
 def _receivers(callee, call):
@@ -43,11 +69,10 @@ def _receivers(callee, call):
     if None in options or any(isinstance(arg, ast.Starred) for arg in call.args):
         return
     if callee in _DISPLAY_CALLS:
-        # Raw data bypasses formatters. A selection can exclude individual hooks.
-        if options.keys() & {"raw", "include", "exclude"}:
-            return
-        for arg in call.args:
-            yield arg, _DISPLAY
+        names = _display_names(options)
+        if names:
+            for arg in call.args:
+                yield arg, names
     elif callee == "IPython.lib.pretty.pretty" and call.args:
         yield call.args[0], {"_repr_pretty_"}
     elif callee == "IPython.start_ipython":
@@ -63,11 +88,15 @@ def _receivers(callee, call):
                     yield value, _INTERACTIVE
 
 
-def _bound_parameters(method, name, *, static):
+def _bound_parameters(method, name, binding):
     """Bind the protocol's arguments only, leaving arbitrary defaults unused."""
     args = method.args
     positional = [*args.posonlyargs, *args.args]
-    count = (0 if static else 1) + (2 if name == "_repr_pretty_" else 0)
+    # IPython.lib.pretty calls cls._repr_pretty_(obj, printer, cycle).
+    if name == "_repr_pretty_":
+        count = 4 if binding == "classmethod" else 3
+    else:
+        count = 0 if binding == "staticmethod" else 1
     keywords = {"include", "exclude"} if name == "_repr_mimebundle_" else set()
     if count > len(positional) and not args.vararg:
         return None
@@ -96,9 +125,9 @@ def _bound_parameters(method, name, *, static):
     return supplied
 
 
-def _static_binding(method, members, context):
+def _binding_kind(method, members, context):
     if not method.decorator_list:
-        return False
+        return "instance"
     if len(method.decorator_list) == 1:
         decorator = method.decorator_list[0]
         if (
@@ -107,7 +136,7 @@ def _static_binding(method, members, context):
             and decorator.id not in members
             and decorator.id not in context
         ):
-            return decorator.id == "staticmethod"
+            return decorator.id
     return None
 
 
@@ -143,6 +172,64 @@ class _Hook:
     display_site: tuple[Path, int, int] | None = None
 
 
+def _bundle_formats(method):
+    """A directly returned bundle takes precedence for its own MIME keys."""
+    body = method.body[1:] if ast.get_docstring(method) is not None else method.body
+    if len(body) != 1 or not isinstance(body[0], ast.Return):
+        return None
+    result = body[0].value
+    if isinstance(result, ast.Tuple) and len(result.elts) == 2:
+        result = result.elts[0]
+    if result is None or (isinstance(result, ast.Constant) and result.value is None):
+        return set()
+    if isinstance(result, ast.Dict) and all(
+        isinstance(key, ast.Constant) and isinstance(key.value, str)
+        for key in result.keys
+    ):
+        return {key.value for key in result.keys}
+    return None
+
+
+def _dispatch(hooks, complete):
+    """IPython catches formatter errors. Preserve uncertainty for fallback calls."""
+    if "_ipython_display_" in hooks:
+        conditional = hooks.keys() & (_DISPLAY - {"_ipython_display_"})
+    elif "_repr_mimebundle_" in hooks and hooks.keys() & _FORMATS.keys():
+        covered = _bundle_formats(hooks["_repr_mimebundle_"].method.node)
+        conditional = {
+            name
+            for name in hooks.keys() & _FORMATS.keys()
+            if covered is None or _FORMATS[name] in covered
+        }
+    else:
+        return list(hooks.values()), complete
+    for name in conditional:
+        del hooks[name]
+    return list(hooks.values()), complete and not conditional
+
+
+def _formatter_members(owners, names):
+    remaining = set(names)
+    for owner in owners:
+        members = _members(owner)
+        for name in sorted(remaining.intersection(members)):
+            method = members[name]
+            # Pretty printing walks class dictionaries and skips non-callables.
+            if name == "_repr_pretty_" and isinstance(method, ast.Constant):
+                continue
+            remaining.remove(name)
+            if not isinstance(method, ast.Constant):
+                yield owner, members, name, method
+        # Each class's own pretty method wins over its repr, which in turn
+        # wins over a pretty method inherited from a later class in the MRO.
+        if "_repr_pretty_" in remaining and "__repr__" in members:
+            fallback = members["__repr__"]
+            if not isinstance(fallback, ast.Constant):
+                remaining.remove("_repr_pretty_")
+                if fallback is None or fallback.decorator_list:
+                    yield owner, members, "_repr_pretty_", None
+
+
 class _IPython(_Collector):
     library = "IPython"
     optional_imports = True
@@ -175,39 +262,29 @@ class _IPython(_Collector):
         owners = [c for c in self._mro(cls) or () if isinstance(c, ast.ClassDef)]
         if any("__new__" in _bindings_in(c.body).names for c in owners):
             return [], False
-        unresolved = set(names)
-        hooks = []
+        hooks = {}
         complete = True
-        for owner in owners:
+        for owner, members, name, method in _formatter_members(owners, names):
             provider = self.imports.owners[owner]
-            members = _members(owner)
-            for name in sorted(unresolved.intersection(members)):
-                unresolved.remove(name)
-                method = members[name]
-                if isinstance(method, ast.Constant):
-                    continue
-                # An opaque descriptor or write can supply another valid
-                # formatter. Keep the ordinary external receiver uncertainty.
-                if method is None or any(
-                    _instance_masks_method(c, name) for c in owners
-                ):
-                    complete = False
-                    continue
-                static = _static_binding(
-                    method, members, provider.class_contexts[owner]
-                )
-                if static is None:
-                    complete = False
-                    continue
-                params = _bound_parameters(method, name, static=static)
-                if params is None:
-                    continue
-                definition = provider._definition(method)
-                if definition is None:
-                    complete = False
-                else:
-                    hooks.append(_Hook(definition, name, params))
-        return hooks, complete
+            if method is None or (
+                name != "_repr_pretty_"
+                and any(_instance_masks_method(c, name) for c in owners)
+            ):
+                complete = False
+                continue
+            binding = _binding_kind(method, members, provider.class_contexts[owner])
+            if binding is None:
+                complete = False
+                continue
+            params = _bound_parameters(method, name, binding)
+            if params is None:
+                continue
+            definition = provider._definition(method)
+            if definition is None:
+                complete = False
+            else:
+                hooks[name] = _Hook(definition, name, params)
+        return _dispatch(hooks, complete)
 
 
 def ipython_callbacks(definitions, parsed, root):

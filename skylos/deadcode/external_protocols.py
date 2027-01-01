@@ -4,7 +4,7 @@ m3u8.load's fifth argument / http_client keyword uses download:
 https://github.com/globocom/m3u8/blob/master/m3u8/__init__.py
 
 This is not general escape analysis. Ambiguous control flow, dynamic arguments,
-definition headers, and re-exports are left unresolved. Explicit class imports
+definition headers and multi-hop re-exports are left unresolved. Class imports
 use unique stable declarations in already-parsed files, never runtime imports.
 """
 
@@ -531,6 +531,28 @@ class _Collector:
         self._scope(node.body, incoming, caller, local_names)
 
 
+def _class_reexports(prepared):
+    """Resolve one explicit import hop without depending on file order."""
+    forwarded = {}
+    for module, collector in prepared:
+        names = {
+            alias.asname or alias.name
+            for node in module.tree.body
+            if isinstance(node, ast.ImportFrom)
+            for alias in node.names
+            if isinstance(collector._import_value(node, alias), ast.ClassDef)
+        }
+        if not names:
+            continue
+        stable: dict[str, object] = {}
+        collector._suite(module.tree.body, {}, None, stable, {}, False)
+        for name in names:
+            cls = stable.get(name)
+            if isinstance(cls, ast.ClassDef):
+                forwarded[f"{collector.module_name}.{name}"] = cls
+    return forwarded
+
+
 def find_external_protocol_callbacks(
     definitions,
     parsed_files: Iterable[ParsedPythonFile],
@@ -619,7 +641,7 @@ def find_external_protocol_callbacks(
             continue
         module, collector = candidates[0]
         prepared.append((module, collector))
-        stable = {}
+        stable: dict[str, object] = {}
         collector._suite(module.tree.body, {}, None, stable, {}, False)
         declarations = {
             node for node in module.tree.body if isinstance(node, ast.ClassDef)
@@ -633,8 +655,8 @@ def find_external_protocol_callbacks(
             ):
                 exports[f"{name}.{local}"] = value
     imports.exports.update(exports)
-    # Refresh owner contexts with the complete direct-export registry before
-    # consumer analysis. No exports are discovered recursively in this pass.
+    imports.exports.update(_class_reexports(prepared))
+    # Refresh base-class bindings only after all stable imports are known.
     for module, collector in prepared:
         collector._suite(module.tree.body, {}, None, {}, {}, False)
     for module in active:

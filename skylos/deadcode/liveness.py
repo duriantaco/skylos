@@ -266,10 +266,10 @@ def apply_dead_code_liveness(
 
 
 @releases_python_ast_cache
-def apply_external_protocol_liveness(definitions, project_root, files, report) -> None:
-    """Activate external callbacks only after ordinary deadness has settled."""
+def apply_external_protocol_liveness(definitions, project_root, files, report) -> set[int]:
+    """Activate external callbacks and return the identities reached from them."""
     if os.getenv("SKYLOS_DEAD_CODE_LIVENESS", "1").lower() in _DISABLE_VALUES:
-        return
+        return set()
     root = Path(project_root).resolve()
     parsed = parse_python_files(_python_files(root, files))
     callbacks = find_external_protocol_callbacks(definitions, parsed, root)
@@ -281,7 +281,7 @@ def apply_external_protocol_liveness(definitions, project_root, files, report) -
         if dynamic:
             dynamic_calls.add((id(target), id(caller)))
     if not callbacks:
-        return
+        return set()
     nodes = {
         id(defn): defn
         for defn in definitions.values()
@@ -323,7 +323,7 @@ def apply_external_protocol_liveness(definitions, project_root, files, report) -
         if caller is None or id(caller) in survivors
     }
     if not seeds:
-        return
+        return set()
     proven = {
         id(target)
         for target, caller in callbacks
@@ -424,6 +424,7 @@ def apply_external_protocol_liveness(definitions, project_root, files, report) -
                         target.line,
                     )
                 )
+    return reached
 
 
 def _mark(defn: Any, reason: str, report: LivenessReport) -> None:

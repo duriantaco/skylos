@@ -22,7 +22,7 @@
 * **cleanup:** Preserve a leading UTF-8 byte-order mark in Python previews and edits. Cleanup now builds anchors and context, checks changed lines and rescans these files. It refuses edits that would introduce a conflicting encoding declaration.
 * **clean:** Keep a leading UTF-8 byte-order mark when removing or commenting out Python dead code. `skylos clean` and `skylos -i` now refuse edits that would turn a comment into a conflicting encoding declaration.
 * **deadcode:** Keep `process_view`, `process_exception` and `process_template_response` on plain classes listed in Django's `MIDDLEWARE` setting. `process_request` and `process_response` still need `MiddlewareMixin`, which is what calls them.
-* **deadcode:** Follow display hooks on objects passed to IPython display and pretty printing, and completion hooks on objects supplied to `start_ipython(user_ns=...)`. Ordinary `print()` calls still leave unused hooks reportable.
+* **deadcode:** Keep methods and data read by IPython display and pretty-print hooks when Skylos can trace the displayed object. Recognize completion hooks in inline `start_ipython(user_ns={...})` dictionaries. Ordinary `print()` calls alone do not activate hooks.
 * **deadcode:** Keep a private method such as `_load` when a subclass calls it through `self` and another base class has a method with the same name. ([#1449](https://github.com/duriantaco/skylos/issues/1449))
 * **deadcode:** Follow Python callbacks on function-local HTML parsers and HTTP handlers when the enclosing function feeds the parser or registers the handler with a server.
 * **deadcode:** Keep TypeScript exports referenced by optional tuple elements, mapped types and JavaScript namespace imports in top-level JSDoc annotations.
