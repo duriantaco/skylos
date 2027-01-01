@@ -22,9 +22,9 @@ verify:
 
 what_it_is: >-
   This rule reports edits to Skylos settings, workflows that run Skylos
-  and files matching either protected path list. The default list covers Skylos
-  settings and agent hooks. You can also protect test inputs and expected
-  outputs anywhere in the repository.
+  and files protected by an inline list or a manifest. The default list
+  covers Skylos settings and agent hooks. You can also protect test inputs
+  and expected outputs anywhere in the repository.
 
 why_it_matters: >-
   An agent can raise a limit, ignore a rule or delete the hook that runs
@@ -158,9 +158,13 @@ how_skylos_decides:
     Set `extra_protected_paths = ["data/ledger.json", "golden/"]` in the
     base commit's Done settings to keep current and future defaults.
     An explicit `protected_paths` list replaces those defaults. Extras
-    follow the selected list, with duplicates removed and a combined
-    limit of 100 paths. Upgrade CI before switching. Skylos 5.14.0 and
-    earlier ignore `extra_protected_paths`.
+    follow the selected list, with duplicates removed and a default combined
+    limit of 10,000 paths. Set `max_protected_paths` up to 1,010,000.
+    Up to 1,000 inline patterns can be globs. For large lists, use
+    `protected_paths_file`. The manifest itself is protected too. Truncated,
+    malformed or unreadable protections block by default. Upgrade CI first.
+    Skylos 5.14.0 and earlier ignore `extra_protected_paths`, `max_protected_paths`
+    and `protected_paths_file`.
   - >-
     Reports a `pyproject.toml` whose parsed `[tool.skylos]` table differs
     from the base version, at the line of the first `[tool.skylos` header.
@@ -175,11 +179,11 @@ how_skylos_decides:
 source_refs:
   - path: skylos/done/checks.py
     symbol: "def check_gate_tampering("
-  - path: skylos/done/checks.py
-    symbol: "def _protected_match("
+  - path: skylos/done/protected_matcher.py
+    symbol: "class ProtectedPathMatcher:"
   - path: skylos/done/checks.py
     symbol: '_SKYLOS_CONFIG_FILES = (".skylos.toml", "skylos.toml")'
-  - path: skylos/done/config.py
+  - path: skylos/done/protected_paths.py
     symbol: "DEFAULT_PROTECTED_PATHS = ("
   - path: skylos/done/config.py
     symbol: '"gate_tampering": "block"'

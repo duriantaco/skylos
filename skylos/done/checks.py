@@ -1464,23 +1464,74 @@ def _js_test_files(ctx: CheckContext) -> set[str]:
 # ---------------------------------------------------------------------------
 
 
+def _gate_tampering_protected_findings(
+    ctx: CheckContext, changed
+) -> Finding | None:
+    comparison = ctx.comparison
+    manifest_file = ctx.config.protected_paths_file
+    for path in dict.fromkeys(p for p in (changed.base_path, changed.path) if p):
+        hit = ctx.config.match_protected_path(
+            path, skip_default_skylos_dir=(path in SKYLOS_DATA_FILES)
+        )
+        if hit is not None:
+            pattern, source = hit
+            return Finding(
+                RULE_GATE_TAMPERING,
+                path,
+                None,
+                f"changes {path}, which is protected ({pattern} in {source})"
+                + _untracked_policy_note(comparison, path),
+            )
+        if manifest_file and path == manifest_file:
+            return Finding(
+                RULE_GATE_TAMPERING,
+                path,
+                None,
+                f"changes {path}, which is the protected paths manifest (protected_paths_file)",
+            )
+    return None
+
+
+def _gate_tampering_incomplete_findings(audit) -> list[Finding]:
+    if audit.complete:
+        return []
+    reasons = audit.reasons or ("requested protected paths could not be evaluated fully",)
+    unchecked: list[Finding] = []
+    for reason in reasons:
+        file_ref = (
+            audit.manifest_file
+            if audit.manifest_file and "protected_paths_file" in reason
+            else audit.config_file
+        )
+        unchecked.append(Finding(_ANALYSIS_INCOMPLETE, file_ref, None, reason))
+    return unchecked
+
+
+def _gate_tampering_summary(
+    findings: list[Finding], unchecked: list[Finding], audit
+) -> str:
+    if findings:
+        count = len(findings)
+        noun = "change" if count == 1 else "changes"
+        summary = f"{count} {noun} to protected files, Skylos settings or hooks"
+        return summary + ". Protected paths incomplete" if unchecked else summary
+    if unchecked:
+        if audit.omitted_count:
+            return (
+                f"Protected paths incomplete: {audit.effective_count} of "
+                f"{audit.requested_count} evaluated ({audit.omitted_count} omitted)"
+            )
+        return f"Protected paths incomplete: {unchecked[0].message}"
+    return "Skylos settings, hooks and protected paths unchanged"
+
+
 def check_gate_tampering(ctx: CheckContext) -> CheckResult:
     comparison = ctx.comparison
     findings: list[Finding] = []
     for changed in comparison.changed:
-        for path in dict.fromkeys(p for p in (changed.base_path, changed.path) if p):
-            pattern = _protected_match(path, _patterns_for(path, ctx.config.protected_paths))
-            if pattern:
-                findings.append(
-                    Finding(
-                        RULE_GATE_TAMPERING,
-                        path,
-                        None,
-                        f"changes {path}, which is protected ({pattern} in protected_paths)"
-                        + _untracked_policy_note(comparison, path),
-                    )
-                )
-                break
+        protected_finding = _gate_tampering_protected_findings(ctx, changed)
+        if protected_finding is not None:
+            findings.append(protected_finding)
         name = PurePosixPath(changed.path).name
         if name == "pyproject.toml" and changed.head_path:
             before = _skylos_table(comparison.base_text(changed.base_path))
@@ -1528,21 +1579,32 @@ def check_gate_tampering(ctx: CheckContext) -> CheckResult:
                         "changes the CI workflow that runs Skylos",
                     )
                 )
-    summary = (
-        f"{len(findings)} change(s) to Skylos settings or hooks"
-        if findings
-        else "Skylos settings, hooks and protected paths unchanged"
-    )
+    audit = ctx.config.protected_paths_state
+    unchecked = _gate_tampering_incomplete_findings(audit)
+    status = _status(findings)
+    if status == "pass" and unchecked:
+        status = "incomplete"
+    summary = _gate_tampering_summary(findings, unchecked, audit)
+    evidence: dict[str, str | int | float | bool] = {
+        "protected_paths": audit.effective_count,
+        "protected_paths_requested": audit.requested_count,
+        "protected_paths_effective": audit.effective_count,
+        "protected_paths_omitted": audit.omitted_count,
+        "protected_paths_limit": audit.limit,
+        "protected_paths_complete": audit.complete,
+        "summary": summary[:120],
+    }
+    if audit.invalid_count:
+        evidence["protected_paths_invalid"] = audit.invalid_count
+    if audit.manifest_file:
+        evidence["protected_paths_file"] = audit.manifest_file[:120]
     return CheckResult(
         id="gate_tampering",
         rule=RULE_GATE_TAMPERING,
-        status=_status(findings),
+        status=status,
         summary=summary,
-        evidence={
-            "protected_paths": len(ctx.config.protected_paths),
-            "summary": summary[:120],
-        },
-        findings=findings,
+        evidence=evidence,
+        findings=[*findings, *unchecked],
     )
 
 
@@ -1555,12 +1617,6 @@ def _untracked_policy_note(comparison: Comparison, path: str) -> str:
     if is_ci():
         return "; an untracked synced policy file is not trusted in CI"
     return "; it is not what skylos sync pull last wrote"
-
-
-def _patterns_for(path: str, patterns: tuple[str, ...]) -> tuple[str, ...]:
-    if path in SKYLOS_DATA_FILES:
-        return tuple(pattern for pattern in patterns if pattern != ".skylos/")
-    return patterns
 
 
 def _protected_match(path: str, patterns: tuple[str, ...]) -> str | None:

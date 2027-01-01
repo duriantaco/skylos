@@ -25,14 +25,14 @@ protected_paths = [
 ```
 
 Use repository-relative filenames, directory prefixes ending in `/` or globs.
-Only the first 100 entries apply. If several config files exist,
-[check which one Done reads](settings.md#which-settings-apply).
+Skylos 5.14.0 only applies the first 100 entries. It ignores
+`extra_protected_paths`, `max_protected_paths` and `protected_paths_file`.
+If several config files exist, [check which settings apply](settings.md#which-settings-apply).
 
 ## Add paths without replacing defaults
 
-**Upgrade CI first.** Skylos 5.14.0 and earlier silently ignore
-`extra_protected_paths`. Keep the [5.14.0 settings](#skylos-5140) until
-every runner supports this option.
+**Upgrade CI first.** Keep the [5.14.0 settings](#skylos-5140) until
+every runner supports the options you use.
 
 ```toml
 [tool.skylos.done]
@@ -40,13 +40,51 @@ extra_protected_paths = ["tests/fixtures/", "data/ledger.json", "golden/"]
 ```
 
 Leave `protected_paths` unset to inherit current and future defaults.
-Setting it, even to `[]`, replaces them. Done appends extras to whichever
-list applies, keeping the first occurrence of each normalized path.
-Both lists accept files, directory prefixes and globs.
+Setting it, even to `[]`, replaces them. Done reads the defaults or
+replacement list first, then `extra_protected_paths`, then the manifest.
+It keeps the first occurrence of each normalized path.
 
-The combined limit is 100 entries. The base list takes priority. Done
-reports truncated additions and ignores a malformed extra list without
-changing the base list.
+`max_protected_paths` limits the **combined** list, including defaults.
+It defaults to 10,000 and accepts 1 to 1,010,000. The two inline lists
+can include up to 1,000 globs in total.
+
+## Protect a large list of files
+
+Commit a UTF-8 manifest on the trusted base branch. For a million paths,
+allow room for the defaults and any extra inline rules too.
+
+```toml
+[tool.skylos.done]
+protected_paths_file = "ci/protected-paths.txt"
+max_protected_paths = 1_010_000
+```
+
+For example, `ci/protected-paths.txt` could contain these three lines.
+
+```text
+data/ledger.json
+golden/
+app/[id]/page.tsx
+```
+
+Use one repository-relative path per line, with LF or CRLF endings.
+A trailing `/` protects a directory. Empty lines are ignored. Spaces
+and square brackets are literal. Use forward slashes and keep globs
+in the inline lists. Manifest entries containing `*`, `?`, backslashes,
+control characters or `..` segments are invalid. Done normalizes `./`
+and repeated separators before matching Git paths.
+
+Done reads the manifest from a regular file of up to 128 MiB in the
+same commit as the settings. Changes to the manifest itself trigger
+`SKY-A114`. Keep it outside Skylos's generated files. The [session
+snapshot limits](agent-hooks.md#why-is-the-baseline-incomplete) still
+apply to edits.
+
+If a limit is exceeded or Done cannot read or evaluate the requested
+protections, `gate_tampering` reports `incomplete`. A protected edit
+still reports `fail`. Both block by default. The [JSON receipt](receipts.md)
+records which protections were omitted and why. An incomplete policy
+has a different digest from a complete policy with the same effective list.
 
 ## What SKY-A114 checks
 

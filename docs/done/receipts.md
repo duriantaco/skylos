@@ -58,6 +58,21 @@ happened, any reason it couldn't run, its duration and whether
 label and reason or base failure message. Readers of the v1 contract and
 Skylos Cloud currently ignore this field.
 
+## Check protected path coverage
+
+The JSON `protected_paths` section names the trusted `manifest_file`, if any,
+and the combined `limit` and `glob_limit`. It counts the distinct valid
+paths Done could read, including defaults. `requested` equals `effective`
+plus `omitted`. Invalid entries count separately under `invalid`. When a
+file cannot be read, its entries cannot be counted. Check `complete` and
+`reasons` even if `omitted` is zero.
+
+`omitted_paths` lists up to 100 omitted entries. An entry longer than 512
+characters is left out of the sample. `omitted_truncated` counts all unlisted
+omissions. To reproduce `omitted_digest`, hash every omitted normalized
+path in policy order with SHA-256, encoding each path as UTF-8 followed by
+one zero byte. The digest is null if there are no omissions.
+
 ## Upload to Skylos Cloud
 
 On a clean branch with committed Done settings, `skylos cloud` attaches the

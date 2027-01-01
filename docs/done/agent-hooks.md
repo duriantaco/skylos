@@ -9,8 +9,10 @@ starting the agent. Setup installs Claude Code and Codex hooks. When it
 finds pytest, Vitest or Jest, it writes `[tool.skylos.done]` using pytest
 defaults or a JS command that writes JUnit XML.
 
-Only a committed Done table enables test runs in hooks. To install hooks
-manually or update older hooks, run the command for your client.
+Only a committed Done table enables test runs in hooks. If the base
+configuration cannot be read or parsed, Stop reports an unfinished check
+and leaves tests unrun. To install hooks manually or update older hooks,
+run the command for your client.
 
 ```bash
 skylos agent install-hooks --claude --project
@@ -76,8 +78,9 @@ garbage collection. Session state uses schema version 2 in
 
 | Snapshot limit | Maximum |
 |---|---|
-| Files and bytes read | 50,000 files, 256 MB |
-| Changes | 1,000 files, 32 MB total, 2 MB per file |
+| Files and bytes read | 50,000 files, 256 MiB |
+| Unchanged files | 32 MiB each, or 128 MiB for the tracked [protected path manifest](fixtures.md#protect-a-large-list-of-files) |
+| Changes | 1,000 files, 32 MiB total, 2 MiB per file, including manifest edits |
 
 Snapshots read the actual bytes. Files changing mid-run, unreadable or
 nonregular files, symlink parents and exceeded limits prevent verification.

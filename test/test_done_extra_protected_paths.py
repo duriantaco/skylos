@@ -6,7 +6,6 @@ import pytest
 
 from skylos.done.config import (
     DEFAULT_PROTECTED_PATHS,
-    MAX_PROTECTED_PATHS,
     parse_done_config,
 )
 from skylos.done.engine import run
@@ -59,33 +58,44 @@ def test_invalid_extra_protected_paths_keep_existing_protection(setting, extra):
     original = parse_done_config(PYPROJECT + setting)
     config = parse_done_config(PYPROJECT + setting + f"extra_protected_paths = {extra}")
     assert config.protected_paths == original.protected_paths
-    assert config.digest() == original.digest()
+    assert config.digest() != original.digest()
+    assert not config.protected_paths_state.complete
     assert config.problems == ("extra_protected_paths must be a list of strings",)
 
 
 def test_extra_protected_paths_share_one_limit_after_deduplication():
-    capacity = MAX_PROTECTED_PATHS - len(DEFAULT_PROTECTED_PATHS)
+    limit = 100
+    capacity = limit - len(DEFAULT_PROTECTED_PATHS)
     paths = [f"data/{i}" for i in range(capacity)]
     extras = [".skylos/", "./data/0", *paths, "data/0"]
-    exact = parse_done_config(
-        PYPROJECT + f"extra_protected_paths = {json.dumps(extras)}"
-    )
+    prefix = PYPROJECT + f"max_protected_paths = {limit}\n"
+    exact = parse_done_config(prefix + f"extra_protected_paths = {json.dumps(extras)}")
     assert not exact.problems
+    assert exact.protected_paths_state.complete
     assert exact.protected_paths == (*DEFAULT_PROTECTED_PATHS, *paths)
     extras.append("overflow")
-    full = parse_done_config(
-        PYPROJECT + f"extra_protected_paths = {json.dumps(extras)}"
-    )
+    full = parse_done_config(prefix + f"extra_protected_paths = {json.dumps(extras)}")
     assert full.protected_paths == exact.protected_paths
-    assert len(full.problems) == 1 and str(MAX_PROTECTED_PATHS) in full.problems[0]
+    assert full.digest() != exact.digest()
+    assert not full.protected_paths_state.complete
+    assert full.protected_paths_state.omitted_paths == ("overflow",)
+    assert len(full.problems) == 1 and str(limit) in full.problems[0]
 
 
 def test_extra_protected_paths_cannot_displace_a_full_replacement_list():
-    base = [f"ops/{i}" for i in range(MAX_PROTECTED_PATHS)]
-    original = PYPROJECT + f"protected_paths = {json.dumps(base)}\n"
+    limit = 100
+    base = [f"ops/{i}" for i in range(limit)]
+    original = (
+        PYPROJECT
+        + f"max_protected_paths = {limit}\n"
+        + f"protected_paths = {json.dumps(base)}\n"
+    )
     config = parse_done_config(original + "extra_protected_paths = ['overflow']")
     assert config.protected_paths == tuple(base)
-    assert config.digest() == parse_done_config(original).digest()
+    assert config.digest() != parse_done_config(original).digest()
+    assert not config.protected_paths_state.complete
+    assert config.protected_paths_state.omitted_count == 1
+    assert config.protected_paths_state.omitted_paths == ("overflow",)
     assert len(config.problems) == 1 and "extra_protected_paths" in config.problems[0]
 
 

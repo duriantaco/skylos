@@ -16,7 +16,8 @@ changed_lines_checked = "block"
 
 To protect fixtures on Skylos 5.14.0, [keep the defaults in `protected_paths`](fixtures.md#skylos-5140).
 Once all runners support [`extra_protected_paths`](fixtures.md#add-paths-without-replacing-defaults),
-you can list just the extra files.
+you can list just the extra files. For a large list, use a
+[protected path manifest](fixtures.md#protect-a-large-list-of-files).
 
 ## Which settings apply?
 
@@ -75,6 +76,8 @@ test_command = "pytest -q"        # default if pytest is available
 test_budget_seconds = 300         # 10 to 3600
 max_stop_blocks = 3               # 1 to 10, local Stop retries
 changed_lines_budget_seconds = 120 # 10 to 1800
+max_protected_paths = 10_000       # 1 to 1_010_000 including defaults, at most 1_000 globs
+# protected_paths_file = "ci/protected-paths.txt" # literal paths and dir/ prefixes (up to 128 MiB)
 # junit_xml = "reports/junit.xml" # for non-pytest commands that write JUnit
 verify_preexisting = true          # base runs: label failing tests, count computed cases,
                                    # confirm JS/TS tests that stopped running

@@ -14,8 +14,7 @@ from skylos.done.config import (
     CHECK_IDS,
     TYPE_CHECKERS,
     DoneConfig,
-    base_config_text,
-    parse_done_config,
+    load_done_config,
 )
 
 if TYPE_CHECKING:
@@ -81,7 +80,7 @@ def run(
         comparison = open_comparison(path, base_ref)
     # The change under review never supplies its own settings: they come
     # from the base commit (the target branch's tip for a pull request).
-    config = parse_done_config(base_config_text(comparison, sha=comparison.config_sha))
+    config = load_done_config(comparison, sha=comparison.config_sha)
     config = _type_check_policy(config, type_check=type_check, checker=checker)
     result = evaluate(comparison, config, run_tests=run_tests)
     if session_id is not None:

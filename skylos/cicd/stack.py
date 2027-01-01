@@ -8,15 +8,12 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from skylos import __version__
-from skylos.cicd.policy import _base_text
-from skylos.config import ConfigError
 from skylos.core.git_context import GitContext
 from skylos.core.safe_cache_io import read_project_text_no_symlink
 from skylos.done.config import (
     CHECK_IDS,
-    CONFIG_FILE_NAMES,
     DoneConfig,
-    parse_done_config,
+    load_done_config_from_git,
 )
 from skylos.done.receipt import (
     MAX_RECEIPT_BYTES,
@@ -85,17 +82,7 @@ def _require_ancestor(context: GitContext, lower: Revision, upper: Revision) -> 
 
 
 def _load_policy(context: GitContext, base: Revision) -> DoneConfig:
-    text = None
-    try:
-        for name in CONFIG_FILE_NAMES:
-            text = _base_text(context, base.sha, name)
-            if text is not None:
-                break
-    except (ConfigError, UnicodeError) as exc:
-        raise StackError(
-            f"Cannot read Done policy at stack base {base.sha}: {exc}"
-        ) from exc
-    config = parse_done_config(text)
+    config = load_done_config_from_git(context, base.sha)
     if config.problems:
         raise StackError(
             "Invalid Done policy at the stack base: " + "; ".join(config.problems)

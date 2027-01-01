@@ -17,6 +17,8 @@ import stat
 import subprocess
 import tempfile
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -41,7 +43,8 @@ from skylos.done.base import (
     is_untracked_skylos_state,
     open_comparison,
 )
-from skylos.done.config import base_config_text, parse_done_config
+from skylos.done.config import DoneConfig, load_done_config
+from skylos.done.protected_paths import MAX_PROTECTED_PATHS_FILE_BYTES
 
 SESSION_PATH = Path(".skylos/agent-session.json")
 LOCK_PATH = Path(".skylos/agent-session.lock")
@@ -53,6 +56,31 @@ MAX_TREE_FILES = 50_000
 MAX_TREE_BYTES = 256 * 1024 * 1024
 _SESSION_ID = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _OBJECT_ID = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+_HOOK_CONFIGS: ContextVar[dict[tuple[Path, str], DoneConfig] | None] = ContextVar(
+    "done_hook_configs", default=None
+)
+
+
+@contextmanager
+def hook_config_scope():
+    """Share immutable base manifests only within one hook invocation."""
+    token = _HOOK_CONFIGS.set({})
+    try:
+        yield
+    finally:
+        _HOOK_CONFIGS.reset(token)
+
+
+def session_config(comparison: Comparison, *, sha: str | None = None) -> DoneConfig:
+    revision = sha or comparison.config_sha
+    cache = _HOOK_CONFIGS.get()
+    key = (comparison.root, revision)
+    if cache is not None and key in cache:
+        return cache[key]
+    config = load_done_config(comparison, sha=revision)
+    if cache is not None and config.protected_paths_state.manifest_digest:
+        cache[key] = config
+    return config
 
 
 def invalidate_latest_receipt(path: str | Path) -> bool:
@@ -69,6 +97,12 @@ def invalidate_latest_receipt(path: str | Path) -> bool:
             "reason": "Verification could not run",
         },
     )
+
+
+def _requires_done(config: DoneConfig) -> bool:
+    # An unreadable policy needs a non-passing receipt. The blocking gate
+    # runs before any test command, including the default pytest command.
+    return config.configured or not config.protected_paths_state.complete
 
 
 def capture_session(
@@ -101,12 +135,12 @@ def capture_session(
             record = session["done_base"]
             _validate_record(comparison, record)
             return record
-        config = parse_done_config(base_config_text(comparison))
-        if not config.configured:
+        config = session_config(comparison)
+        if not _requires_done(config):
             return None
         try:
             if before_edit:
-                tree = _stable_tree(comparison)
+                tree = _stable_tree(comparison, config)
                 head_tree = _git_text(comparison._context, "rev-parse", "HEAD^{tree}")
                 if tree == (head_tree or "").strip():
                     base_sha = comparison.head_sha
@@ -144,14 +178,15 @@ def open_session_comparison(path: str | Path, session_id: str) -> Comparison:
     state = _read_state(comparison.root)
     session = state["sessions"].get(session_id)
     record = session.get("done_base") if isinstance(session, dict) else None
-    _validate_record(comparison, record)
-    tree = _stable_tree(comparison)
+    config = _validate_record(comparison, record)
+    tree = _stable_tree(comparison, config)
     changed, untracked = _changed_files(
         comparison._context, record["base_sha"], head_tree=tree
     )
     comparison.base_sha = record["base_sha"]
     comparison.base_source = "session" if record["source"] == "session" else "head"
     comparison.config_sha = record["config_sha"]
+    comparison._session_config = (comparison.config_sha, config)
     comparison.changed = changed
     comparison._untracked = untracked
     comparison._head_tree = tree
@@ -177,7 +212,7 @@ def assert_session_unchanged(comparison: Comparison) -> None:
     current = open_comparison(comparison.root)
     if (
         current.head_sha != comparison.head_sha
-        or _stable_tree(current) != comparison._head_tree
+        or _stable_tree(current, load_done_config(comparison)) != comparison._head_tree
     ):
         raise DoneError(
             "the working tree changed during verification; recheck before finishing"
@@ -436,7 +471,7 @@ def _publish(root: Path, state: dict, session_id: str, session: dict) -> None:
         )
 
 
-def _validate_record(comparison: Comparison, record: Any) -> None:
+def _validate_record(comparison: Comparison, record: Any) -> DoneConfig:
     if not isinstance(record, dict):
         raise DoneError("no session baseline is available; start a new agent session")
     if "error" in record:
@@ -468,11 +503,12 @@ def _validate_record(comparison: Comparison, record: Any) -> None:
         raise DoneError(
             "the session baseline and its configuration do not share the recorded history"
         )
-    config = parse_done_config(base_config_text(comparison, sha=record["config_sha"]))
-    if not config.configured or record.get("config_digest") != config.digest():
+    config = session_config(comparison, sha=record["config_sha"])
+    if not _requires_done(config) or record.get("config_digest") != config.digest():
         raise DoneError("the session's trusted configuration cannot be verified")
     if record.get("tree_digest") != _tree_digest(comparison, record["base_sha"]):
         raise DoneError("the session baseline inventory cannot be verified")
+    return config
 
 
 def _tree_digest(comparison: Comparison, sha: str) -> str:
@@ -482,15 +518,35 @@ def _tree_digest(comparison: Comparison, sha: str) -> str:
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
-def _stable_tree(comparison: Comparison) -> str:
-    tree = _snapshot_tree(comparison)
+def _stable_tree(comparison: Comparison, config: DoneConfig) -> str:
+    audit = config.protected_paths_state
+    manifest = audit.manifest_file if audit.manifest_digest else None
+    tree = _snapshot_tree(comparison, manifest)
     current = open_comparison(comparison.root)
-    if current.head_sha != comparison.head_sha or _snapshot_tree(current) != tree:
+    if (
+        current.head_sha != comparison.head_sha
+        or _snapshot_tree(current, manifest) != tree
+    ):
         raise DoneError("the working tree changed while capturing the session baseline")
     return tree
 
 
-def _snapshot_tree(comparison: Comparison) -> str:
+def _snapshot_contents(
+    root: Path, path: str, mode: int, limit: int
+) -> tuple[bytes, str]:
+    if stat.S_ISLNK(mode):
+        return _read_link(root, path), "120000"
+    text = read_project_text_no_symlink(
+        root, path, max_bytes=limit, encoding="latin1", newline=""
+    )
+    if text is None or not stat.S_ISREG(mode):
+        raise DoneError(
+            f"cannot safely snapshot {path}: nonregular, unreadable or over {limit} bytes"
+        )
+    return text.encode("latin1"), "100755" if mode & stat.S_IXUSR else "100644"
+
+
+def _snapshot_tree(comparison: Comparison, manifest: str | None) -> str:
     raw = _git_bytes(comparison._context, "ls-tree", "-r", "-z", comparison.head_sha)
     current = _git_bytes(
         comparison._context,
@@ -556,33 +612,23 @@ def _snapshot_tree(comparison: Comparison) -> str:
                 continue
             except OSError:
                 raise DoneError("could not inspect a session file") from None
-            if stat.S_ISLNK(file_mode):
-                data = _read_link(comparison.root, path)
-                git_mode = "120000"
-            else:
-                text = read_project_text_no_symlink(
-                    comparison.root,
-                    path,
-                    max_bytes=MAX_SNAPSHOT_BYTES,
-                    encoding="latin1",
-                    newline="",
-                )
-                if text is None or not stat.S_ISREG(file_mode):
-                    raise DoneError(
-                        f"cannot safely snapshot {path}: nonregular, unreadable or over 32 MB"
-                    )
-                data = text.encode("latin1")
-                git_mode = "100755" if file_mode & stat.S_IXUSR else "100644"
+            # Only the trusted manifest may be larger for the comparison with
+            # HEAD. A changed blob still has to fit the regular snapshot limits.
+            limit = (
+                MAX_PROTECTED_PATHS_FILE_BYTES
+                if expected and path == manifest
+                else MAX_SNAPSHOT_BYTES
+            )
+            data, git_mode = _snapshot_contents(comparison.root, path, file_mode, limit)
             read_total += len(data)
             if read_total > MAX_TREE_BYTES:
                 raise DoneError("the session tree exceeds 256 MB of file contents")
             algorithm = (
                 hashlib.sha1 if len(comparison.head_sha) == 40 else hashlib.sha256
             )
-            actual_oid = algorithm(
-                b"blob " + str(len(data)).encode() + b"\0" + data
-            ).hexdigest()
-            if expected == (git_mode, "blob", actual_oid):
+            digest = algorithm(b"blob " + str(len(data)).encode() + b"\0")
+            digest.update(data)
+            if expected == (git_mode, "blob", digest.hexdigest()):
                 continue
             changed_count += 1
             if changed_count > MAX_SNAPSHOT_FILES:
