@@ -101,23 +101,73 @@ def _get_module_result(module_root, file_path=None, *, source_files=None):
     return entry["result"]
 
 
-def _convert_symbols(symbols_data, file_path):
+_MAX_GO_QUALITY_SOURCE_BYTES = 2_000_000
+
+
+def _indexed_module_result(result):
+    indexed = result.get("_skylos_indexed")
+    if indexed is not None:
+        return indexed
+    findings_by_file = {}
+    for finding in result.get("findings", ()):
+        raw_file = finding.get("file", "")
+        if not raw_file:
+            continue
+        try:
+            resolved = str(Path(raw_file).resolve())
+        except OSError:
+            resolved = str(raw_file)
+        findings_by_file.setdefault(resolved, []).append(finding)
+
+    symbols_data = result.get("symbols") or {}
+    raw_defs = symbols_data.get("defs", ())
+    unreachable = {
+        d["name"] for d in raw_defs if d.get("reachability") == "unreachable"
+    }
+    defs_by_file = {}
+    for d in raw_defs:
+        file_key = d.get("file")
+        if file_key:
+            defs_by_file.setdefault(file_key, []).append(d)
+
+    refs_by_file = {}
+    for r in symbols_data.get("refs", ()):
+        name = r.get("name")
+        file_key = r.get("file")
+        if file_key and name not in unreachable:
+            refs_by_file.setdefault(file_key, []).append((name, file_key))
+
+    indexed = (findings_by_file, defs_by_file, refs_by_file)
+    result["_skylos_indexed"] = indexed
+    return indexed
+
+
+def _convert_symbols(symbols_data, file_path, *, indexed_defs=None, indexed_refs=None):
     if not symbols_data:
         return [], []
 
     file_str = str(file_path)
     defs = []
-    refs = []
 
-    unreachable = {
-        d["name"]
-        for d in symbols_data.get("defs", [])
-        if d.get("reachability") == "unreachable"
-    }
+    if indexed_defs is not None and indexed_refs is not None:
+        raw_file_defs = indexed_defs.get(file_str, ())
+        refs = list(indexed_refs.get(file_str, ()))
+    else:
+        unreachable = {
+            d["name"]
+            for d in symbols_data.get("defs", [])
+            if d.get("reachability") == "unreachable"
+        }
+        raw_file_defs = [
+            d for d in symbols_data.get("defs", []) if d.get("file") == file_str
+        ]
+        refs = [
+            (r["name"], r["file"])
+            for r in symbols_data.get("refs", [])
+            if r.get("file") == file_str and r.get("name") not in unreachable
+        ]
 
-    for d in symbols_data.get("defs", []):
-        if d.get("file") != file_str:
-            continue
+    for d in raw_file_defs:
         defn = Definition(
             name=d["name"],
             t=d["type"],
@@ -134,10 +184,6 @@ def _convert_symbols(symbols_data, file_path):
         if defn.is_exported or d.get("reachability") == "reachable":
             defn.references = 1
         defs.append(defn)
-
-    for r in symbols_data.get("refs", []):
-        if r.get("file") == file_str and r.get("name") not in unreachable:
-            refs.append((r["name"], r["file"]))
 
     return defs, refs
 
@@ -163,10 +209,9 @@ def scan_go_file(file_path, cfg, *, go_scan_scope=None):
     result = _get_module_result(module_root, file_path, source_files=source_files)
     is_generated = _is_generated_go_file(file_path)
 
-    findings = result.get("findings", [])
-    file_findings = [
-        f for f in findings if Path(f.get("file", "")).resolve() == file_path.resolve()
-    ]
+    resolved_file_str = str(file_path.resolve())
+    findings_by_file, defs_by_file, refs_by_file = _indexed_module_result(result)
+    file_findings = list(findings_by_file.get(resolved_file_str, ()))
 
     for f in file_findings:
         rid = f.get("rule_id", "")
@@ -177,20 +222,34 @@ def scan_go_file(file_path, cfg, *, go_scan_scope=None):
     if is_generated:
         defs, refs = [], []
     else:
-        defs, refs = _convert_symbols(symbols_data, str(file_path.resolve()))
+        defs, refs = _convert_symbols(
+            symbols_data,
+            resolved_file_str,
+            indexed_defs=defs_by_file,
+            indexed_refs=refs_by_file,
+        )
 
     # Run tree-sitter-based quality checks
     quality_findings = []
     if not is_generated and Parser is not None and GO_LANG is not None:
         try:
-            source = file_path.read_bytes()
-            parser = Parser(GO_LANG)
-            tree = parser.parse(source)
-            quality_findings = scan_go_quality(
-                tree.root_node,
-                source,
-                str(file_path),
+            from skylos.core.safe_cache_io import (
+                read_bytes_no_symlink,
+                source_file_max_bytes,
             )
+
+            source = read_bytes_no_symlink(
+                file_path,
+                max_bytes=source_file_max_bytes(_MAX_GO_QUALITY_SOURCE_BYTES),
+            )
+            if source is not None:
+                parser = Parser(GO_LANG)
+                tree = parser.parse(source)
+                quality_findings = scan_go_quality(
+                    tree.root_node,
+                    source,
+                    str(file_path),
+                )
         except Exception:
             import os
 
@@ -298,9 +357,13 @@ def _scoped_go_context(file_path, module_root, scope, *, legacy_project=False):
             # scanner retains its existing invocation and discovery policy.
             return engine_root, None
         engine_root.relative_to(root)
-        selected = tuple(
-            sorted({str(path) for path in admitted if path.is_relative_to(engine_root)})
-        )
+        selected_key = (cache_key, str(engine_root))
+        selected = _go_scope_cache.get(selected_key)
+        if selected is None:
+            selected = tuple(
+                sorted({str(path) for path in admitted if path.is_relative_to(engine_root)})
+            )
+            _go_scope_cache[selected_key] = selected
         return engine_root, selected
     except (OSError, TypeError, ValueError) as exc:
         raise GoEngineError("Invalid admitted Go source scope") from exc

@@ -57,9 +57,13 @@ def apply_dart_project_bindings(definitions, metadata_by_file, project_root):
         if str(definition.filename).endswith(".dart"):
             by_file[str(Path(definition.filename).resolve())].append(definition)
     packages = {}
+    scanned_manifest_dirs = set()
     for path in metadata:
         directory = Path(path).parent
         while directory == root or root in directory.parents:
+            if directory in scanned_manifest_dirs:
+                break
+            scanned_manifest_dirs.add(directory)
             manifest = directory / "pubspec.yaml"
             if manifest.is_file() and not manifest.is_symlink():
                 text = (
@@ -75,6 +79,17 @@ def apply_dart_project_bindings(definitions, metadata_by_file, project_root):
             if directory == root:
                 break
             directory = directory.parent
+
+    resolved_path_cache = {}
+
+    def resolved_path_str(raw_path) -> str:
+        key = str(raw_path)
+        cached = resolved_path_cache.get(key)
+        if cached is not None:
+            return cached
+        value = str(Path(raw_path).resolve())
+        resolved_path_cache[key] = value
+        return value
 
     def resolve(owner, source):
         if source.startswith("dart:"):
@@ -128,6 +143,19 @@ def apply_dart_project_bindings(definitions, metadata_by_file, project_root):
             if (not shown or name in shown) and name not in hidden
         }
 
+    exported_memo = {}
+
+    def _merge_exported(target, name, values):
+        bucket = target.setdefault(name, [])
+        if not values:
+            return
+        seen_ids = {id(item) for item in bucket}
+        for item in values:
+            item_id = id(item)
+            if item_id not in seen_ids:
+                seen_ids.add(item_id)
+                bucket.append(item)
+
     def exported(path, seen=frozenset()):
         if path in _SDK:
             # This is a finite known subset, not a version-pinned exhaustive SDK
@@ -135,6 +163,10 @@ def apply_dart_project_bindings(definitions, metadata_by_file, project_root):
             return {name: [] for name in _SDK[path]}, True
         if path not in metadata or path in seen:
             return {}, path not in metadata
+        if not seen and path in exported_memo:
+            return exported_memo[path]
+        if path in exported_memo:
+            return exported_memo[path]
         owner = unit(path)
         found = {
             name: list(values)
@@ -142,6 +174,8 @@ def apply_dart_project_bindings(definitions, metadata_by_file, project_root):
             if not name.startswith("_")
         }
         unresolved = False
+        cycle_hit = False
+        next_seen = seen | {path}
         for member in units[owner]:
             for name in metadata[member].get("declared_names", []):
                 if not name.startswith("_"):
@@ -152,11 +186,19 @@ def apply_dart_project_bindings(definitions, metadata_by_file, project_root):
                     if provider is None:
                         unresolved = True
                         continue
-                    names, unknown = exported(provider, seen | {path})
+                    if provider in next_seen:
+                        cycle_hit = True
+                        continue
+                    names, unknown = exported(provider, next_seen)
                     unresolved |= unknown
                     for name, values in selected(names, directive).items():
-                        found.setdefault(name, []).extend(values)
-        return found, unresolved
+                        _merge_exported(found, name, values)
+        result = (found, unresolved)
+        if not cycle_hit and not seen:
+            exported_memo[path] = result
+        elif not cycle_hit:
+            exported_memo[path] = result
+        return result
 
     def credit(values, reason):
         for definition in values:
@@ -217,7 +259,7 @@ def apply_dart_project_bindings(definitions, metadata_by_file, project_root):
             target = extension.dart_extension_target
             if not subtype(owner, receiver, target):
                 continue
-            provider = unit(str(Path(extension.filename).resolve()))
+            provider = unit(resolved_path_str(extension.filename))
             if member.startswith("_") and provider != owner:
                 continue
             methods = members[provider].get(f"{extension.name}.{member}", [])
@@ -256,7 +298,7 @@ def apply_dart_project_bindings(definitions, metadata_by_file, project_root):
             return []
         found = []
         for extension in visible_extensions[owner].values():
-            provider = unit(str(Path(extension.filename).resolve()))
+            provider = unit(resolved_path_str(extension.filename))
             if member.startswith("_") and provider != owner:
                 continue
             methods = members[provider].get(f"{extension.name}.{member}", [])
@@ -354,7 +396,7 @@ def apply_dart_project_bindings(definitions, metadata_by_file, project_root):
                             definition.heuristic_refs["dart_explicit_export"] = 1.0
                             if definition.type == "extension":
                                 provider_owner = unit(
-                                    str(Path(definition.filename).resolve())
+                                    resolved_path_str(definition.filename)
                                 )
                                 for name, group in members[provider_owner].items():
                                     if not name.startswith(definition.name + "."):

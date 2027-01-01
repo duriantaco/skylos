@@ -317,7 +317,7 @@ def _requirement_specs(
     return specs
 
 
-_TOML_HEADER_RE = re.compile(r"^\s*\[\[?\s*([^\[\]]+?)\s*\]\]?\s*(?:#.*)?$")
+_TOML_HEADER_RE = re.compile(r"^\s*\[\[?\s*([^\[\]\s][^\[\]]*?)\s*\]\]?[ \t]*(?:#[^\r\n]*)?$")
 _POETRY_DEPENDENCY_TABLE_RE = re.compile(
     r"tool\.poetry\.(?:dependencies|dev-dependencies|group\.[^.]+\.dependencies)"
 )

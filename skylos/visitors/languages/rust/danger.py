@@ -2543,23 +2543,41 @@ class _SecurityFlow(_ScopeAttributes):
     def names_used_by_child_modules(self, names):
         """A private item is visible to its module's descendants, which live
         in other files; a name one of them mentions has callers not seen here."""
+        import os
+
         targets = []
         self.child_module_files(self.root, False, targets)
         if any(target is None for target in targets):
             return set(names)
         used = set()
         budget = _CHILD_MODULE_FILES
+        skip_dirs = {".git", "target", "vendor", "node_modules"}
         for target in targets:
             files = []
-            if target.is_file():
+            if target.is_file() and not target.is_symlink():
                 files = [target]
-            elif target.is_dir():
-                files = sorted(target.rglob("*.rs"))
+            elif target.is_dir() and not target.is_symlink():
+                for dirpath, dirnames, filenames in os.walk(target):
+                    dirnames[:] = sorted(
+                        d
+                        for d in dirnames
+                        if d not in skip_dirs
+                        and not os.path.islink(os.path.join(dirpath, d))
+                    )
+                    base = Path(dirpath)
+                    for filename in sorted(filenames):
+                        if not filename.endswith(".rs"):
+                            continue
+                        files.append(base / filename)
+                        if len(files) > budget:
+                            return set(names)
             for file in files:
                 budget -= 1
                 if budget < 0:
                     return set(names)
                 try:
+                    if file.is_symlink() or file.stat().st_size > 2_000_000:
+                        return set(names)
                     text = file.read_text(encoding="utf-8", errors="ignore")
                 except OSError:
                     return set(names)

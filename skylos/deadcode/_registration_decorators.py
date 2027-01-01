@@ -4,11 +4,13 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 from typing import Any, Sequence
-from skylos.deadcode.python_ast import ParsedPythonFile
+from skylos.deadcode.python_ast import ParsedPythonFile, parsed_source
 from skylos.deadcode._registration_common import (
     _FUNCTION_NODES,
+    _child_stmt_blocks,
     _resolved,
     _first_param,
+    _iter_all_statements,
     _own_body_nodes,
     _import_aliases,
     _decorator_reference,
@@ -42,19 +44,32 @@ def _key_value(node: ast.AST, constants: dict[str, str]) -> str | None:
     return None
 
 
+def _returns_param_in_own_stmts(
+    node: ast.FunctionDef | ast.AsyncFunctionDef, param: str
+) -> bool:
+    stack: list[ast.stmt] = list(reversed(node.body))
+    while stack:
+        stmt = stack.pop()
+        if isinstance(stmt, ast.Return):
+            if isinstance(stmt.value, ast.Name) and stmt.value.id == param:
+                return True
+            continue
+        if isinstance(stmt, (*_FUNCTION_NODES, ast.ClassDef)):
+            continue
+        for block in _child_stmt_blocks(stmt):
+            stack.extend(reversed(block))
+    return False
+
+
 def _tag_keys_on_param(
     node: ast.FunctionDef | ast.AsyncFunctionDef, constants: dict[str, str]
 ) -> set[str]:
     param = _first_param(node)
-    if param is None:
+    if param is None or not _returns_param_in_own_stmts(node, param):
         return set()
     keys: set[str] = set()
-    returns_param = False
     for child in _own_body_nodes(node):
-        if isinstance(child, ast.Return):
-            if isinstance(child.value, ast.Name) and child.value.id == param:
-                returns_param = True
-        elif (
+        if (
             isinstance(child, ast.Call)
             and isinstance(child.func, ast.Name)
             and child.func.id == "setattr"
@@ -77,9 +92,7 @@ def _tag_keys_on_param(
                     and target.value.id == param
                 ):
                     keys.add(target.attr)
-    if returns_param:
-        return keys
-    return set()
+    return keys
 
 
 def _tagging_keys(
@@ -103,39 +116,106 @@ def _tagging_keys(
     return keys
 
 
+def _target_names(target: ast.AST) -> frozenset[str]:
+    names: set[str] = set()
+    for node in ast.walk(target):
+        if isinstance(node, ast.Name):
+            names.add(node.id)
+    return frozenset(names)
+
+
+def _walk_comprehension_generators(
+    generators: Sequence[ast.comprehension],
+    active: frozenset[str],
+    walk,
+) -> frozenset[str]:
+    elt_active = active
+    for generator in generators:
+        walk(generator.target, active)
+        walk(generator.iter, active)
+        gen_names = _target_names(generator.target)
+        if gen_names:
+            elt_active = elt_active | gen_names
+            if_active = active | gen_names
+        else:
+            if_active = active
+        for cond in generator.ifs:
+            walk(cond, if_active)
+    return elt_active
+
+
+def _record_collected_call(
+    node: ast.Call, active: frozenset[str], constants: dict[str, str], keys: set[str]
+) -> None:
+    if (
+        isinstance(node.func, ast.Name)
+        and node.func.id in {"getattr", "hasattr"}
+        and len(node.args) >= 2
+        and isinstance(node.args[0], ast.Name)
+        and node.args[0].id in active
+    ):
+        key = _key_value(node.args[1], constants)
+        if key:
+            keys.add(key)
+
+
+_LEAF_WALK_TYPES = (
+    ast.Name,
+    ast.Constant,
+    ast.Load,
+    ast.Store,
+    ast.Del,
+    ast.Pass,
+    ast.Break,
+    ast.Continue,
+    ast.operator,
+    ast.unaryop,
+    ast.cmpop,
+    ast.boolop,
+)
+
+
+def _walk_non_leaf_children(node: ast.AST, active: frozenset[str], walk) -> None:
+    for field_name in node._fields:
+        value = getattr(node, field_name, None)
+        if isinstance(value, list):
+            for item in value:
+                if isinstance(item, ast.AST) and not isinstance(item, _LEAF_WALK_TYPES):
+                    walk(item, active)
+            continue
+        if isinstance(value, ast.AST) and not isinstance(value, _LEAF_WALK_TYPES):
+            walk(value, active)
+
+
 def _collected_keys(tree: ast.Module, constants: dict[str, str]) -> set[str]:
     keys: set[str] = set()
 
-    def scan(target: ast.AST, nodes) -> None:
-        names = set()
-        for node in ast.walk(target):
-            if isinstance(node, ast.Name):
-                names.add(node.id)
-        if not names:
+    def walk(node: ast.AST, active: frozenset[str]) -> None:
+        if isinstance(node, _LEAF_WALK_TYPES):
             return
-        for root in nodes:
-            for child in ast.walk(root):
-                if (
-                    isinstance(child, ast.Call)
-                    and isinstance(child.func, ast.Name)
-                    and child.func.id in {"getattr", "hasattr"}
-                    and len(child.args) >= 2
-                    and isinstance(child.args[0], ast.Name)
-                    and child.args[0].id in names
-                ):
-                    key = _key_value(child.args[1], constants)
-                    if key:
-                        keys.add(key)
-
-    for node in ast.walk(tree):
+        if active and isinstance(node, ast.Call):
+            _record_collected_call(node, active, constants, keys)
         if isinstance(node, (ast.For, ast.AsyncFor)):
-            scan(node.target, node.body)
-        elif isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
-            for generator in node.generators:
-                scan(generator.target, [node.elt, *generator.ifs])
-        elif isinstance(node, ast.DictComp):
-            for generator in node.generators:
-                scan(generator.target, [node.key, node.value, *generator.ifs])
+            walk(node.target, active)
+            walk(node.iter, active)
+            body_active = active | _target_names(node.target)
+            for stmt in node.body:
+                walk(stmt, body_active)
+            for stmt in node.orelse:
+                walk(stmt, active)
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+            elt_active = _walk_comprehension_generators(node.generators, active, walk)
+            walk(node.elt, elt_active)
+            return
+        if isinstance(node, ast.DictComp):
+            elt_active = _walk_comprehension_generators(node.generators, active, walk)
+            walk(node.key, elt_active)
+            walk(node.value, elt_active)
+            return
+        _walk_non_leaf_children(node, active, walk)
+
+    walk(tree, frozenset())
     return keys
 
 
@@ -149,22 +229,45 @@ def find_registered_decorator_targets(
     for path, name in (module_names or {}).items():
         modules_by_file[_resolved(Path(path), resolved_files)] = name
 
-    file_info = []
-    registration: dict[str, set[str]] = {}  # leaf name -> qualified names
-    tagging: dict[str, dict[str, set[str]]] = {}  # leaf -> {qualified: keys}
+    decorated_files: list[
+        tuple[ParsedPythonFile, str, str, dict[str, str], dict[str, str], list[ast.AST]]
+    ] = []
+    parsed_meta = []
     collected: set[str] = set()
     aliases: dict[str, str] = {}
     for parsed in parsed_files:
         file_key = _resolved(parsed.path, resolved_files)
         module = modules_by_file.get(file_key, "")
         names, modules = _import_aliases(parsed.tree, module or None, parsed.path)
-        file_info.append((parsed, file_key, module, names, modules))
         if module:
             for local, target in names.items():
                 aliases[f"{module}.{local}"] = target
-        constants = _module_string_constants(parsed.tree)
-        collected |= _collected_keys(parsed.tree, constants)
+        source = parsed_source(parsed)
+        decorated_nodes: list[ast.AST] = []
+        if source is None or "@" in source:
+            for stmt in _iter_all_statements(parsed.tree):
+                if isinstance(stmt, _FUNCTION_NODES) and stmt.decorator_list:
+                    decorated_nodes.append(stmt)
+        if decorated_nodes:
+            decorated_files.append(
+                (parsed, file_key, module, names, modules, decorated_nodes)
+            )
+        parsed_meta.append((parsed, module, source))
+    if not decorated_files:
+        return []
 
+    constants_by_tree: dict[int, dict[str, str]] = {}
+    for parsed, _module, source in parsed_meta:
+        if source is None or (
+            "for" in source and ("getattr" in source or "hasattr" in source)
+        ):
+            constants = _module_string_constants(parsed.tree)
+            constants_by_tree[id(parsed.tree)] = constants
+            collected |= _collected_keys(parsed.tree, constants)
+
+    registration: dict[str, set[str]] = {}
+    tagging: dict[str, dict[str, set[str]]] = {}
+    for parsed, module, _source in parsed_meta:
         def qualified(name: str) -> str:
             if module:
                 return f"{module}.{name}"
@@ -172,6 +275,11 @@ def find_registered_decorator_targets(
 
         for name in collect_local_registration_decorators(parsed.tree):
             registration.setdefault(name, set()).add(qualified(name))
+        if not collected:
+            continue
+        constants = constants_by_tree.get(id(parsed.tree))
+        if constants is None:
+            constants = _module_string_constants(parsed.tree)
         local_tagging: dict[str, set[str]] = {}
         for stmt in parsed.tree.body:
             if isinstance(stmt, _FUNCTION_NODES):
@@ -183,7 +291,6 @@ def find_registered_decorator_targets(
                 and len(stmt.targets) == 1
                 and isinstance(stmt.targets[0], ast.Name)
             ):
-                # ``parse_frame = _parse_frame_factory(KIND)`` or a plain alias.
                 value = stmt.value
                 while isinstance(value, ast.Call):
                     value = value.func
@@ -198,8 +305,8 @@ def find_registered_decorator_targets(
             if keys & collected:
                 live_tagging.setdefault(leaf, set()).add(qualified_name)
     factories: dict[str, set[str]] = {}
-    for source in (registration, live_tagging):
-        for leaf, qualified_names in source.items():
+    for source_map in (registration, live_tagging):
+        for leaf, qualified_names in source_map.items():
             factories.setdefault(leaf, set()).update(qualified_names)
     if not factories:
         return []
@@ -219,18 +326,16 @@ def find_registered_decorator_targets(
         if getattr(defn, "type", None) not in {"function", "method"}:
             continue
         try:
-            path = Path(getattr(defn, "filename", ""))
+            filename = getattr(defn, "filename", "")
             line = int(getattr(defn, "line", 0) or 0)
         except (TypeError, ValueError):
             continue
-        defs_by_line.setdefault((_resolved(path, resolved_files), line), defn)
+        defs_by_line.setdefault((_resolved(filename, resolved_files), line), defn)
 
     targets: list[Any] = []
     seen: set[int] = set()
-    for parsed, file_key, module, names, modules in file_info:
-        for node in ast.walk(parsed.tree):
-            if not isinstance(node, _FUNCTION_NODES) or not node.decorator_list:
-                continue
+    for _parsed, file_key, module, names, modules, decorated_nodes in decorated_files:
+        for node in decorated_nodes:
             for decorator in node.decorator_list:
                 leaf, qualified_name = _decorator_reference(
                     decorator, names, modules, module

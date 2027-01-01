@@ -3,9 +3,64 @@
 from __future__ import annotations
 
 import ast
+import fnmatch
 import os
 from itertools import islice
 from pathlib import Path
+
+_RGLOB_PRUNE_DIRS = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".tox",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".next",
+        ".nuxt",
+        "target",
+        "dist",
+        "build",
+    }
+)
+_MAX_RGLOB_WALK_ENTRIES = 20_000
+
+
+def _bounded_pruned_rglob(candidate: Path, pattern: str) -> list[Path] | None:
+    explicit_parts = set(Path(pattern).parts)
+    matches: list[Path] = []
+    visited = 0
+    for dirpath, dirnames, filenames in os.walk(candidate, followlinks=False):
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in _RGLOB_PRUNE_DIRS or d in explicit_parts
+        )
+        base = Path(dirpath)
+        for name in sorted(filenames):
+            visited += 1
+            if visited > _MAX_RGLOB_WALK_ENTRIES:
+                return None
+            entry = base / name
+            rel = entry.relative_to(candidate).as_posix()
+            if fnmatch.fnmatchcase(name, pattern) or fnmatch.fnmatchcase(rel, pattern):
+                matches.append(entry)
+                if len(matches) > 512:
+                    return None
+        for d in dirnames:
+            visited += 1
+            if visited > _MAX_RGLOB_WALK_ENTRIES:
+                return None
+            entry = base / d
+            rel = entry.relative_to(candidate).as_posix()
+            if fnmatch.fnmatchcase(d, pattern) or fnmatch.fnmatchcase(rel, pattern):
+                matches.append(entry)
+                if len(matches) > 512:
+                    return None
+    return matches
 
 from skylos.deadcode.python_project_sources import (
     NULL,
@@ -514,14 +569,14 @@ def _method(index, receiver, name, args, kwargs, path):
             ):
                 return None
             try:
-                iterator = (
-                    candidate.rglob(pattern)
-                    if name == "rglob"
-                    else candidate.glob(pattern)
-                )
-                values = list(islice(iterator, 513))
-                if len(values) > 512:
-                    return None
+                if name == "rglob":
+                    values = _bounded_pruned_rglob(candidate, pattern)
+                    if values is None:
+                        return None
+                else:
+                    values = list(islice(candidate.glob(pattern), 513))
+                    if len(values) > 512:
+                        return None
                 return [value for value in values if _inside(index, value) is not None]
             except (OSError, ValueError, NotImplementedError):
                 return None

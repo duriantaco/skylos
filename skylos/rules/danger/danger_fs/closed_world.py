@@ -59,7 +59,10 @@ _TEST_DIRS = frozenset({"test", "tests"})
 # import statement (a parenthesised name list continues on later lines but
 # never changes the module).
 _FROM_IMPORT_RE = re.compile(r"^[ \t]*from[ \t]+(\.*)([\w.]*)[ \t]+import\b(.*)$", re.M)
-_IMPORT_RE = re.compile(r"^[ \t]*import[ \t]+([\w., \t]+?)[ \t]*(?:#.*)?$", re.M)
+_IMPORT_RE = re.compile(
+    r"^[ \t]*import[ \t]+([\w.][\w.,]*(?:[ \t]+[\w.,]+)*)[ \t]*(?:#[^\r\n]*)?$",
+    re.M,
+)
 
 _DYNAMIC_IMPORT_RE = re.compile(
     r"\b(?:import_module|__import__|spec_from_file_location|load_source|"
@@ -340,11 +343,24 @@ class _ProjectIndex:
                 continue
             if word.search(other_text) and word.search(self.code_text(other)):
                 return False
-            if reachable & self._imported_modules(other, other_text) and (
-                reachable & self._imported_modules(other, self.code_text(other))
+            if reachable & self._cached_imported_modules(other, other_text, False) and (
+                reachable & self._cached_imported_modules(other, self.code_text(other), True)
             ):
                 return False
         return not self._named_in_config(relative) and not self._dynamically_loadable(path)
+
+    def _cached_imported_modules(self, path: Path, text: str, is_code: bool) -> set[str]:
+        cache = getattr(self, "_imported_modules_cache", None)
+        if cache is None:
+            cache = {}
+            self._imported_modules_cache = cache
+        key = (path, is_code)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        modules = self._imported_modules(path, text)
+        cache[key] = modules
+        return modules
 
     def _imported_modules(self, path: Path, text: str) -> set[str]:
         """Dotted modules (and ``module.name`` for ``from`` imports) that

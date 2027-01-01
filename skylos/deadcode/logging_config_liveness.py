@@ -18,6 +18,7 @@ from skylos.deadcode._registration_common import (
     _import_aliases,
 )
 from skylos.deadcode.provider_method_liveness import _ProofLimit, _ProviderCalls
+from skylos.deadcode.python_ast import parsed_source
 from skylos.deadcode._reachability_bindings import bound_names
 
 
@@ -79,6 +80,7 @@ class _LoggingConfigurations(_ProviderCalls):
         self.consumer_names = {
             alias.asname or alias.name
             for module in parsed
+            if (src := parsed_source(module)) is None or "dictConfig" in src
             for statement in ast.walk(module.tree)
             if isinstance(statement, ast.ImportFrom)
             and statement.module == "logging.config"
@@ -731,14 +733,43 @@ class _LoggingConfigurations(_ProviderCalls):
         return matches[0] if len(matches) == 1 else None
 
 
+def _child_stmt_blocks(stmt: ast.AST) -> list[list[ast.stmt]]:
+    blocks: list[list[ast.stmt]] = []
+    for attr in ("finalbody", "orelse", "body"):
+        sub = getattr(stmt, attr, None)
+        if sub:
+            blocks.append(sub)
+    for container_attr in ("handlers", "cases"):
+        items = getattr(stmt, container_attr, None)
+        if items:
+            blocks.extend(item.body for item in reversed(items) if item.body)
+    return blocks
+
+
+def _iter_module_statements(tree: ast.AST):
+    stack = list(reversed(getattr(tree, "body", ())))
+    while stack:
+        stmt = stack.pop()
+        yield stmt
+        for block in _child_stmt_blocks(stmt):
+            stack.extend(reversed(block))
+
+
 def find_logging_config_targets(definitions, parsed_files, root):
     """Return (factory, consumer owner) pairs with a proven source flow."""
     parsed = list(parsed_files)
+    parsed_with_src = [(module, parsed_source(module)) for module in parsed]
+    if not any(
+        source is None or "dictConfig" in source
+        for _module, source in parsed_with_src
+    ):
+        return []
     # Do not add another source index to projects with no factory configuration.
     aliases = {
         alias.asname or alias.name
-        for module in parsed
-        for statement in ast.walk(module.tree)
+        for module, source in parsed_with_src
+        if source is None or "dictConfig" in source
+        for statement in _iter_module_statements(module.tree)
         if isinstance(statement, ast.ImportFrom)
         and statement.module == "logging.config"
         for alias in statement.names
@@ -752,7 +783,10 @@ def find_logging_config_targets(definitions, parsed_files, root):
             or isinstance(node.func, ast.Name)
             and node.func.id in aliases
         )
-        for module in parsed
+        for module, source in parsed_with_src
+        if source is None
+        or "dictConfig" in source
+        or (aliases and any(alias in source for alias in aliases))
         for node in ast.walk(module.tree)
     ):
         return []
@@ -760,7 +794,8 @@ def find_logging_config_targets(definitions, parsed_files, root):
         isinstance(node, ast.Constant)
         and isinstance(node.value, str)
         and node.value in {"()", "class"}
-        for module in parsed
+        for module, source in parsed_with_src
+        if source is None or "()" in source or "class" in source
         for node in ast.walk(module.tree)
     ):
         return []

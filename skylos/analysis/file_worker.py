@@ -28,6 +28,7 @@ from skylos.core.linter import LinterVisitor
 from skylos.core.safe_cache_io import (
     read_project_text_no_symlink,
     read_text_no_symlink,
+    source_file_max_bytes,
     strip_utf8_bom,
 )
 from skylos.rules.danger.calls import DangerousCallsRule
@@ -55,6 +56,7 @@ class _WorkerOptions:
     visitor_class: type
     test_aware_visitor_class: type
     framework_aware_visitor_class: type
+    include_source_lines: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,8 +116,9 @@ def _file_and_module(file_or_args, mod):
 
 
 def _read_python_source(file, project_root=None) -> str:
+    max_bytes = source_file_max_bytes(MAX_PYTHON_SOURCE_BYTES)
     read_kwargs = {
-        "max_bytes": MAX_PYTHON_SOURCE_BYTES,
+        "max_bytes": max_bytes,
         "encoding": "utf-8",
     }
     if project_root is None:
@@ -125,7 +128,7 @@ def _read_python_source(file, project_root=None) -> str:
     if source is None:
         raise SourceReadError(
             "source must be a regular, non-symlink UTF-8 file no larger than "
-            f"{MAX_PYTHON_SOURCE_BYTES} bytes"
+            f"{max_bytes} bytes"
         )
     # Python skips a leading byte-order mark; ast.parse(str) does not.
     return strip_utf8_bom(source)
@@ -358,6 +361,7 @@ def _run_visitors(
     framework_visitor.visit(prepared.tree)
     framework_visitor.finalize()
     visitor = options.visitor_class(mod, file)
+    visitor._source = prepared.source
     visitor.visit(prepared.tree)
     visitor.finalize()
     _copy_framework_metadata(framework_visitor, visitor)
@@ -436,6 +440,7 @@ def _success_result(
     *,
     analysis_error: dict | list[dict] | None = None,
     annotation_coverage=None,
+    include_source_lines: bool = True,
 ) -> tuple:
     visitor = visitors.visitor
     return (
@@ -458,7 +463,7 @@ def _success_result(
         visitor.instance_attr_types,
         getattr(visitor, "_used_attr_names", set()),
         getattr(visitor, "_used_attr_names_with_context", set()),
-        prepared.source.splitlines(True),
+        prepared.source.splitlines(True) if include_source_lines else [],
         getattr(visitor, "param_method_refs", {}),
         getattr(visitor, "call_arg_types", {}),
         artifacts.clone_fragments,
@@ -599,6 +604,7 @@ def _process_python_file(file, mod, cfg, source, options: _WorkerOptions) -> tup
         artifacts,
         analysis_error=analysis_error,
         annotation_coverage=annotation_coverage,
+        include_source_lines=options.include_source_lines,
     )
 
 
@@ -636,6 +642,7 @@ def process_file(
     visitor_class: type = Visitor,
     test_aware_visitor_class: type = TestAwareVisitor,
     framework_aware_visitor_class: type = FrameworkAwareVisitor,
+    include_source_lines: bool = True,
 ) -> tuple | None:
     """Process one source file and return the analyzer worker result tuple."""
     file, mod = _file_and_module(file_or_args, mod)
@@ -652,6 +659,7 @@ def process_file(
         visitor_class=visitor_class,
         test_aware_visitor_class=test_aware_visitor_class,
         framework_aware_visitor_class=framework_aware_visitor_class,
+        include_source_lines=include_source_lines,
     )
     if str(file).endswith((".py", ".pyi", ".pyw")):
         return _process_python_entry(file, mod, config_file, options)

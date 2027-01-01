@@ -98,11 +98,21 @@ _DYNAMIC_LOOKUP_REASON = (
     "name, exec/eval, import *) could reach it."
 )
 DefinitionLocations = dict[tuple[Path, int, str], list[tuple[str, "Definition"]]]
+_WORD_RE = re.compile(r"\w+")
 
 
-def _path(value: str | Path, root: Path) -> Path:
+def _path(
+    value: str | Path, root: Path, cache: dict[str | Path, Path] | None = None
+) -> Path:
+    if cache is not None:
+        cached = cache.get(value)
+        if cached is not None:
+            return cached
     path = Path(value)
-    return (root / path if not path.is_absolute() else path).resolve()
+    resolved = (root / path if not path.is_absolute() else path).resolve()
+    if cache is not None:
+        cache[value] = resolved
+    return resolved
 
 
 def _source_reference_count(definition: Definition) -> int:
@@ -132,6 +142,7 @@ class PythonReachabilityReport:
         self._data_names: frozenset[str] | None = None
         self._cog_imports: frozenset[tuple[str, str]] | None = None
         self._pytest_modules: dict[Path, bool] = {}
+        self._path_cache: dict[str | Path, Path] = {}
         self._definitions = definitions
         self.index = SourceIndex()
         self.graph = ReferenceGraph()
@@ -257,21 +268,23 @@ class PythonReachabilityReport:
         """
         if self.graph.unread_text:
             return set()
-        named = self._names_in_source()
         methods = self.index.method_classes
-        unnamed = set()
         retained = self.protected_keys | self.protected_callback_keys
+        candidates = []
         for key in retained - self.name_exposed_keys:
             if key not in methods:
                 continue
             definition = self.index.candidates[key]
             name = definition.simple_name
-            if name in named or (name.startswith("__") and name.endswith("__")):
+            if name.startswith("__") and name.endswith("__"):
                 continue
             if getattr(definition, "decorators", None):
                 continue
-            unnamed.add(key)
-        return unnamed
+            candidates.append((key, name))
+        if not candidates:
+            return set()
+        named = self._names_in_source()
+        return {key for key, name in candidates if name not in named}
 
     def direct_call_sites(self, names: set[str]) -> tuple[set[str], set[str]]:
         """Names the project only calls as ``name(...)``, and only as ``self.name(...)``.
@@ -279,39 +292,76 @@ class PythonReachabilityReport:
         A value use, a string spelling, argument unpacking at a call site or a
         call on any other receiver leaves the callee or its arguments unknown.
         """
+        if not names:
+            return set(), set()
         bare: set[str] = set()
         on_self: set[str] = set()
         unknown: set[str] = set()
+        remaining = set(names)
         for module in self.index.modules.values():
             nodes = list(ast.walk(module.tree))
-            calls = {
-                id(node.func): node for node in nodes if isinstance(node, ast.Call)
-            }
+            calls: dict[int, ast.Call] = {}
             for node in nodes:
-                if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                    if len(node.value) > 65_536:
-                        return set(), set()
-                    unknown.update(re.findall(r"\w+", node.value))
+                if type(node) is ast.Call:
+                    fn = node.func
+                    fn_type = type(fn)
+                    if (fn_type is ast.Name and fn.id in names) or (
+                        fn_type is ast.Attribute and fn.attr in names
+                    ):
+                        calls[id(fn)] = node
+            for node in nodes:
+                node_type = type(node)
+                if node_type is ast.Constant:
+                    val = node.value
+                    if isinstance(val, str):
+                        if len(val) > 65_536:
+                            return set(), set()
+                        if val.isidentifier():
+                            if val in remaining:
+                                unknown.add(val)
+                                remaining.discard(val)
+                                if not remaining:
+                                    return set(), set()
+                        else:
+                            hit = remaining.intersection(_WORD_RE.findall(val))
+                            if hit:
+                                unknown.update(hit)
+                                remaining.difference_update(hit)
+                                if not remaining:
+                                    return set(), set()
                     continue
-                if not isinstance(node, (ast.Name, ast.Attribute)):
-                    continue
-                if not isinstance(node.ctx, ast.Load):
-                    continue
-                call = calls.get(id(node))
-                if isinstance(node, ast.Name):
+                if node_type is ast.Name:
+                    name = node.id
+                    if name not in remaining or not isinstance(node.ctx, ast.Load):
+                        continue
+                    call = calls.get(id(node))
                     if call is None or _unpacks_arguments(call):
-                        unknown.add(node.id)
+                        unknown.add(name)
+                        remaining.discard(name)
+                        if not remaining:
+                            return set(), set()
                     else:
-                        bare.add(node.id)
-                elif call is None or _unpacks_arguments(call):
-                    unknown.add(node.attr)
-                elif isinstance(node.value, ast.Name) and node.value.id in (
-                    "self",
-                    "cls",
-                ):
-                    on_self.add(node.attr)
-                else:
-                    unknown.add(node.attr)
+                        bare.add(name)
+                elif node_type is ast.Attribute:
+                    attr = node.attr
+                    if attr not in remaining or not isinstance(node.ctx, ast.Load):
+                        continue
+                    call = calls.get(id(node))
+                    if call is None or _unpacks_arguments(call):
+                        unknown.add(attr)
+                        remaining.discard(attr)
+                        if not remaining:
+                            return set(), set()
+                    elif type(node.value) is ast.Name and node.value.id in (
+                        "self",
+                        "cls",
+                    ):
+                        on_self.add(attr)
+                    else:
+                        unknown.add(attr)
+                        remaining.discard(attr)
+                        if not remaining:
+                            return set(), set()
         wanted = names - unknown
         return wanted & (bare - on_self), wanted & (on_self - bare)
 
@@ -320,13 +370,17 @@ class PythonReachabilityReport:
             names: set[str] = set()
             for module in self.index.modules.values():
                 for node in ast.walk(module.tree):
-                    if isinstance(node, ast.Attribute):
+                    node_type = type(node)
+                    if node_type is ast.Attribute:
                         names.add(node.attr)
-                    elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                    elif node_type is ast.Name and isinstance(node.ctx, ast.Load):
                         names.add(node.id)
-                    elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    elif node_type is ast.Constant and isinstance(node.value, str):
                         if len(node.value) <= 65_536:
-                            names.update(re.findall(r"\w+", node.value))
+                            if node.value.isidentifier():
+                                names.add(node.value)
+                            else:
+                                names.update(_WORD_RE.findall(node.value))
             self._referenced_names = frozenset(names)
         return self._referenced_names
 
@@ -401,7 +455,11 @@ class PythonReachabilityReport:
             return False
         if key in self.index.method_classes or key in self.index.nested_parents:
             return False
-        path = _path(str(getattr(definition, "filename", "")), self.project_root)
+        path = _path(
+            str(getattr(definition, "filename", "")),
+            self.project_root,
+            self._path_cache,
+        )
         module = self.index.modules.get(path)
         if module is None:
             return False
@@ -546,6 +604,7 @@ def _source_paths(files: Iterable[str | Path], root: Path) -> tuple[list[Path], 
 def _canonical_modules(
     module_names: Mapping[str | Path, str] | None,
     root: Path,
+    path_cache: dict[str | Path, Path] | None = None,
 ) -> dict[Path, str] | None:
     if module_names is None:
         return None
@@ -554,7 +613,7 @@ def _canonical_modules(
         if not isinstance(identity, str):
             continue
         try:
-            canonical[_path(path, root)] = identity
+            canonical[_path(path, root, path_cache)] = identity
         except (OSError, ValueError, RuntimeError):
             continue
     return canonical
@@ -589,7 +648,7 @@ def _load_modules(
         if node_count > _MAX_NODES:
             _incomplete(report, "Python reachability AST limit exceeded")
             return False
-        module = ModuleInfo(source.path, source.tree)
+        module = ModuleInfo(source.path, source.tree, source=source.source)
         identity = (
             _definition_module_identity(module, locations)
             if module_names is None
@@ -609,14 +668,16 @@ def _load_modules(
 
 
 def _definition_locations(
-    definitions: Mapping[str, Definition], root: Path
+    definitions: Mapping[str, Definition],
+    root: Path,
+    path_cache: dict[str | Path, Path] | None = None,
 ) -> DefinitionLocations:
     indexed: DefinitionLocations = defaultdict(list)
     for key, definition in definitions.items():
         if getattr(definition, "type", "") not in {"function", "method"}:
             continue
         try:
-            file = _path(definition.filename, root)
+            file = _path(definition.filename, root, path_cache)
         except (ValueError, OSError, RuntimeError):
             continue
         indexed[file, definition.line, definition.simple_name].append((key, definition))
@@ -703,8 +764,8 @@ def analyze_python_reachability(
     from skylos.deadcode.finite_dispatch import record_finite_dispatch_references
 
     dispatch_edges = record_finite_dispatch_references(definitions, parsed)
-    locations = _definition_locations(definitions, root)
-    canonical = _canonical_modules(module_names, root)
+    locations = _definition_locations(definitions, root, report._path_cache)
+    canonical = _canonical_modules(module_names, root, report._path_cache)
     if not _load_modules(report, parsed, locations, canonical):
         return report
     for module in report.index.modules.values():
@@ -715,6 +776,8 @@ def analyze_python_reachability(
         module.bindings = stable_receivers(
             report.index, module, module.tree.body, module.bindings
         )
+    report.index._qualified_cache.clear()
+    report.index._cache_qualified = True
     ignored_by_module: dict[Path, set[tuple[int, int]]] = defaultdict(set)
     for path, line, column in ignored_load_sites:
         ignored_by_module[path].add((line, column))
@@ -766,14 +829,22 @@ _COG_SUFFIXES = (
 
 
 def _cog_block_imports(root: Path) -> frozenset[tuple[str, str]]:
+    from skylos.analysis.ast_cache import MODE_STRICT, load_python_source
+
     found: set[tuple[str, str]] = set()
     files = discover_source_files(
         root, _COG_SUFFIXES, exclude_folders=sorted(DEFAULT_EXCLUDE_FOLDERS)
     )
     for path in files[:_MAX_DATA_FILES]:
-        text = read_text_no_symlink(
-            path, max_bytes=_MAX_DATA_FILE_BYTES, encoding="utf-8", errors="ignore"
-        )
+        p = Path(path)
+        if p.suffix == ".py":
+            text = load_python_source(p, MODE_STRICT)
+            if text is not None and len(text.encode("utf-8", errors="ignore")) > _MAX_DATA_FILE_BYTES:
+                text = None
+        else:
+            text = read_text_no_symlink(
+                path, max_bytes=_MAX_DATA_FILE_BYTES, encoding="utf-8", errors="ignore"
+            )
         if not text or "[[[cog" not in text:
             continue
         for block in _cog_blocks(text):

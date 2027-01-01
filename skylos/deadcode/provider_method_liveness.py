@@ -14,13 +14,21 @@ class _ProofLimit(Exception):
     pass
 
 
+_MAX_PROVIDER_FILES = 2048
+_MAX_PROVIDER_NODES = 1_500_000
+
+
 class _ProviderCalls(_RegistrationReceivers):
     def __init__(self, definitions, parsed_files):
+        if len(parsed_files) > _MAX_PROVIDER_FILES:
+            raise _ProofLimit
         super().__init__(definitions, parsed_files)
         self.steps = 0
         self.deferred = {}
         for parsed in parsed_files:
             self.prepare(parsed)
+            if len(self.parents) > _MAX_PROVIDER_NODES:
+                raise _ProofLimit
 
     def step(self):
         self.steps += 1
@@ -347,6 +355,7 @@ def find_provider_method_targets(
                     found.setdefault(
                         id(definition), (definition, owners.get(owner), None)
                     )
+        del source
         try:
             from skylos.deadcode.provider_source_dispatch import _SourceDispatch
 

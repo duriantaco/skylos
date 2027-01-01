@@ -454,12 +454,15 @@ def _build_ts_import_graph(
                     ):
                         defs[target_key].references += 1
 
-    for resolved in consume_all_exports:
+    if consume_all_exports:
+        non_import_defs_by_file = defaultdict(list)
         for defn in defs.values():
-            if str(defn.filename) != resolved or defn.type == "import":
-                continue
-            consumed_exports[resolved].add(defn.simple_name)
-            defn.references = max(defn.references, 1)
+            if defn.type != "import":
+                non_import_defs_by_file[str(defn.filename)].append(defn)
+        for resolved in consume_all_exports:
+            for defn in non_import_defs_by_file.get(resolved, ()):
+                consumed_exports[resolved].add(defn.simple_name)
+                defn.references = max(defn.references, 1)
 
     for defn in defs.values():
         if str(defn.filename) in namespace_export_surfaces and defn.is_exported:
@@ -563,37 +566,45 @@ def _resolve_reexport_aliases(
 def _resolve_namespace_reexports(
     consumed_exports, wildcard_edges, defs, ts_raw_imports, monorepo_resolver=None
 ):
+    if not wildcard_edges:
+        return
     local_defs_by_file = defaultdict(set)
+    import_names_by_file = defaultdict(set)
     for defn in defs.values():
-        if defn.type != "import":
-            local_defs_by_file[str(defn.filename)].add(defn.simple_name)
+        file_str = str(defn.filename)
+        if defn.type == "import":
+            import_names_by_file[file_str].add(defn.simple_name)
+        else:
+            local_defs_by_file[file_str].add(defn.simple_name)
+
+    raw_imports_by_file = {str(k): v for k, v in ts_raw_imports.items()}
 
     for reexporter, sources in wildcard_edges.items():
         consumed_from_reexporter = consumed_exports.get(reexporter, set())
         if not consumed_from_reexporter:
             continue
-
+        ns_names = import_names_by_file.get(reexporter)
+        if not ns_names or not (ns_names & consumed_from_reexporter):
+            continue
+        raw_imports = raw_imports_by_file.get(reexporter)
+        if not raw_imports:
+            continue
+        wildcard_targets = set()
+        for imp in raw_imports:
+            if "*" not in imp["names"]:
+                continue
+            resolved = _resolve_ts_import(imp, reexporter, monorepo_resolver)
+            if resolved:
+                wildcard_targets.add(resolved)
         for source_file in sources:
-            for importer_file, raw_imports in ts_raw_imports.items():
-                if str(importer_file) != reexporter:
-                    continue
-                for imp in raw_imports:
-                    resolved = _resolve_ts_import(imp, str(importer_file), monorepo_resolver)
-                    if resolved != source_file:
-                        continue
-                    if "*" in imp["names"]:
-                        ns_names = set()
-                        for dk, dv in defs.items():
-                            if str(dv.filename) == reexporter and dv.type == "import":
-                                ns_names.add(dv.simple_name)
-                        for ns_name in ns_names:
-                            if ns_name in consumed_from_reexporter:
-                                source_defs = local_defs_by_file.get(source_file, set())
-                                for name in source_defs:
-                                    consumed_exports[source_file].add(name)
-                                    target_key = f"{source_file}:{name}"
-                                    if target_key in defs:
-                                        defs[target_key].references += 1
+            if source_file not in wildcard_targets:
+                continue
+            source_defs = local_defs_by_file.get(source_file, set())
+            for name in source_defs:
+                consumed_exports[source_file].add(name)
+                target_key = f"{source_file}:{name}"
+                if target_key in defs:
+                    defs[target_key].references += 1
 
 
 _VSCODE_EXTENSION_LIFECYCLE_EXPORTS = frozenset({"activate", "deactivate"})
@@ -3151,6 +3162,9 @@ def _has_shebang(path: str) -> bool:
         return True
 
 
+_NAME_SEARCH_WORD_RE = re.compile(r"[\w$-]+")
+
+
 def _names_written_elsewhere(project_root: str, candidates: set[str], exclude_folders):
     """Candidates whose file name (without extension) another repository file writes.
 
@@ -3165,11 +3179,22 @@ def _names_written_elsewhere(project_root: str, candidates: set[str], exclude_fo
             stems.setdefault(stem, set()).add(path)
     if not stems:
         return set()
-    pattern = re.compile(
-        r"(?<![\w$-])("
-        + "|".join(sorted((re.escape(stem) for stem in stems), key=len, reverse=True))
-        + r")(?![\w$-])"
-    )
+    stem_keys = frozenset(stems)
+    skip_dirs = set(_NAME_SEARCH_SKIPPED_DIRS) | {
+        "dist",
+        "build",
+        ".next",
+        ".nuxt",
+        "target",
+        "coverage",
+        "vendor",
+        ".venv",
+        "__pycache__",
+    }
+    for folder in exclude_folders or ():
+        name = str(folder).replace("\\", "/").rstrip("/")
+        if name and "/" not in name and "*" not in name:
+            skip_dirs.add(name)
     named: set[str] = set()
     root = os.path.realpath(project_root)
     walked = 0
@@ -3178,7 +3203,7 @@ def _names_written_elsewhere(project_root: str, candidates: set[str], exclude_fo
         subdirectories[:] = [
             name
             for name in subdirectories
-            if name not in _NAME_SEARCH_SKIPPED_DIRS
+            if name not in skip_dirs
             and not os.path.islink(os.path.join(directory, name))
         ]
         for name in names:
@@ -3203,8 +3228,9 @@ def _names_written_elsewhere(project_root: str, candidates: set[str], exclude_fo
             if b"\0" in data[:8192]:
                 continue
             text = data.decode("utf-8", errors="replace")
-            for match in pattern.finditer(text):
-                for candidate in stems.get(match.group(1), ()):
+            matched_tokens = stem_keys.intersection(_NAME_SEARCH_WORD_RE.findall(text))
+            for token in matched_tokens:
+                for candidate in stems[token]:
                     if candidate != path:
                         named.add(candidate)
             if len(named) == len(candidates):
@@ -3825,27 +3851,29 @@ def find_unused_ts_exports(
 
     api_surface = set()
     if wildcard_edges:
-        reexported_by = defaultdict(set)
+        reexported_from = defaultdict(set)
+        all_wildcard_nodes = set()
         for reexporter, sources in wildcard_edges.items():
+            reexp_real = os.path.realpath(reexporter)
+            all_wildcard_nodes.add(reexp_real)
             for src in sources:
-                reexported_by[os.path.realpath(src)].add(os.path.realpath(reexporter))
+                src_real = os.path.realpath(src)
+                all_wildcard_nodes.add(src_real)
+                reexported_from[reexp_real].add(src_real)
 
-        for src_real in reexported_by:
-            visited = set()
-            queue = [src_real]
-            reaches_entry = False
-            while queue:
-                current = queue.pop()
-                if current in visited:
-                    continue
-                visited.add(current)
-                if _is_ts_reachability_root(current, entry_points):
-                    reaches_entry = True
-                    break
-                for parent in reexported_by.get(current, []):
-                    queue.append(parent)
-            if reaches_entry:
-                api_surface.add(src_real)
+        queue = [
+            node
+            for node in all_wildcard_nodes
+            if _is_ts_reachability_root(node, entry_points)
+        ]
+        visited = set(queue)
+        while queue:
+            current = queue.pop()
+            for child in reexported_from.get(current, ()):
+                api_surface.add(child)
+                if child not in visited:
+                    visited.add(child)
+                    queue.append(child)
 
     findings = []
     for defn in demoted_exports:

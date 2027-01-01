@@ -1441,13 +1441,18 @@ def _default_exclude_folders() -> set[str]:
     }
 
 
+_MAX_DISCOVER_PYTHON_BYTES = 2_000_000
+
+
 def _scan_python_file(
     root: Path, py_file: Path
 ) -> tuple[str, _LLMDetectorVisitor] | None:
     try:
+        if py_file.is_symlink() or py_file.stat().st_size > _MAX_DISCOVER_PYTHON_BYTES:
+            return None
         source = py_file.read_text(encoding="utf-8", errors="ignore")
         tree = ast.parse(source, filename=str(py_file))
-    except (SyntaxError, UnicodeDecodeError):
+    except (OSError, SyntaxError, UnicodeDecodeError, RecursionError):
         return None
 
     rel = str(py_file.relative_to(root))
@@ -1513,11 +1518,25 @@ def _link_prompt_inputs(scanned_files: list[tuple[str, _LLMDetectorVisitor]]) ->
 
 
 def _collect_python_files(root: Path, exclude_folders: set[str]) -> list[Path]:
+    import os
+
     files = []
-    for py_file in root.rglob("*.py"):
-        if _should_skip_python_file(root, py_file, exclude_folders):
-            continue
-        files.append(py_file)
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if d not in exclude_folders
+            and not d.endswith(".egg-info")
+            and not os.path.islink(os.path.join(dirpath, d))
+        ]
+        base = Path(dirpath)
+        for filename in filenames:
+            if not filename.endswith(".py"):
+                continue
+            py_file = base / filename
+            if py_file.is_symlink() or _should_skip_python_file(root, py_file, exclude_folders):
+                continue
+            files.append(py_file)
     return sorted(files)
 
 

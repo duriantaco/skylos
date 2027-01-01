@@ -427,17 +427,19 @@ _AWS_SECRET_LITERAL = re.compile(
 )
 
 _SEGMENTED_SECRET_KEY_RE = (
-    r"(?i:(?:[A-Za-z0-9]+[_-])*(?:(?:api|private)[_-]key|token|secret|"
+    r"(?i:(?:[A-Za-z0-9]++[_-])*(?:(?:api|private)[_-]key|token|secret|"
     r"password|passwd|pwd|bearer|credentials?)"
-    r"(?![A-Za-z0-9_-]*[_-](?:hash|digest|checksum|fingerprint)"
-    r"(?:[_-]|(?![A-Za-z0-9_-])))"
-    r"(?:[_-][A-Za-z0-9]+)*)"
+    r"(?:[_-](?!(?:hash|digest|checksum|fingerprint)(?![A-Za-z0-9]))"
+    r"[A-Za-z0-9]++)*+)"
 )
 _COMPACT_SECRET_KEY_RE = (
     r"(?i:[A-Za-z0-9]*(?:(?:api|private)key|token|secret|password|passwd|pwd|"
     r"bearer|credentials?))"
 )
-_SECRET_KEY_NAME_RE = rf"(?:{_SEGMENTED_SECRET_KEY_RE}|{_COMPACT_SECRET_KEY_RE})"
+_SECRET_KEY_NAME_RE = rf"(?>{_SEGMENTED_SECRET_KEY_RE}|{_COMPACT_SECRET_KEY_RE})"
+_KEYED_KEY_LOOKAHEAD_RE = (
+    r"(?=[A-Za-z0-9_-]{3,256}(?![A-Za-z0-9_-])['\"]?(?:\s*[:=]|[ \t]+string[ \t]*=))"
+)
 
 # How a name is bound to a quoted value: ``name = "v"``, ``name: "v"``, Go's
 # ``name := "v"``, a type annotation (``API_TOKEN: &str = "v"`` in Rust,
@@ -458,7 +460,7 @@ _KEYED_VALUE_SEPARATOR_RE = (
 GENERIC_KEYED_VALUE = re.compile(
     rf"""(?x)
     (?<![A-Za-z0-9_-])
-    (?P<key_quote>['"]?)(?P<key>{_SECRET_KEY_NAME_RE})(?P=key_quote)
+    (?P<key_quote>['"]?){_KEYED_KEY_LOOKAHEAD_RE}(?P<key>{_SECRET_KEY_NAME_RE})(?P=key_quote)
     (?![A-Za-z0-9_-])
     {_KEYED_VALUE_SEPARATOR_RE}(?P<q>['"])(?P<val>[^'"]{{16,}})(?P=q)
 """
@@ -499,7 +501,7 @@ GENERIC_VALUE = re.compile(
     rf"""(?x)
     (?:
       (?<![A-Za-z0-9_-])
-      (?P<key_quote>['"]?){_SECRET_KEY_NAME_RE}(?P=key_quote)
+      (?P<key_quote>['"]?){_KEYED_KEY_LOOKAHEAD_RE}{_SECRET_KEY_NAME_RE}(?P=key_quote)
       (?![A-Za-z0-9_-])
       {_KEYED_VALUE_SEPARATOR_RE}(?P<q>['"])(?P<val>[^'"]{{16,}})(?P=q)
     )
@@ -5336,40 +5338,45 @@ def scan_ctx(
 
         findings.extend(_extra_private_key_findings(file_lines, line_number, rel_path))
 
-        decoded = decode_provider_views(
-            line_content,
-            provider_prefixes=_DECODE_PROVIDER_PREFIXES,
-            include_record_escapes=True,
-            max_candidates=min(128, decode_candidates_left),
-            max_decoded_bytes=min(65_536, decode_bytes_left),
+        skip_decode = (
+            (decode_candidates_left <= 0 and "secret_decode_candidate_count_limit" in decode_diagnostics)
+            or (decode_bytes_left <= 0 and "secret_decode_byte_limit" in decode_diagnostics)
         )
-        decode_candidates_left = max(
-            0, decode_candidates_left - decoded.candidates_checked
-        )
-        decode_bytes_left = max(0, decode_bytes_left - decoded.decoded_bytes)
-        if not decoded.complete:
-            decode_diagnostics.update(decoded.diagnostics)
-            if decode_incomplete_line is None:
-                decode_incomplete_line = line_number
-        if decoded.views:
-            findings.extend(
-                _decoded_provider_findings(
+        if not skip_decode:
+            decoded = decode_provider_views(
+                line_content,
+                provider_prefixes=_DECODE_PROVIDER_PREFIXES,
+                include_record_escapes=True,
+                max_candidates=min(128, decode_candidates_left),
+                max_decoded_bytes=min(65_536, decode_bytes_left),
+            )
+            decode_candidates_left = max(
+                0, decode_candidates_left - decoded.candidates_checked
+            )
+            decode_bytes_left = max(0, decode_bytes_left - decoded.decoded_bytes)
+            if not decoded.complete:
+                decode_diagnostics.update(decoded.diagnostics)
+                if decode_incomplete_line is None:
+                    decode_incomplete_line = line_number
+            if decoded.views:
+                findings.extend(
+                    _decoded_provider_findings(
+                        decoded.views,
+                        line_content=line_content,
+                        line_number=line_number,
+                        rel_path=rel_path,
+                        provider_values=provider_values,
+                        raw_findings=findings[line_finding_start:],
+                    )
+                )
+                structured_decoded, issues = _decoded_secret_record_findings(
                     decoded.views,
-                    line_content=line_content,
                     line_number=line_number,
                     rel_path=rel_path,
-                    provider_values=provider_values,
-                    raw_findings=findings[line_finding_start:],
+                    existing=findings[line_finding_start:],
                 )
-            )
-            structured_decoded, issues = _decoded_secret_record_findings(
-                decoded.views,
-                line_number=line_number,
-                rel_path=rel_path,
-                existing=findings[line_finding_start:],
-            )
-            findings.extend(structured_decoded)
-            record_diagnostics.update(issues)
+                findings.extend(structured_decoded)
+                record_diagnostics.update(issues)
 
         decoded_provider_matches = set()
         decoded_contexts = decoded_context_spans.get(line_number, ())

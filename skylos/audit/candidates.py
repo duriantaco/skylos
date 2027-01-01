@@ -420,19 +420,34 @@ def _discover_audit_files(
         ):
             discovered.append(resolved_target)
     else:
-        for env_file in target.rglob(".env*"):
-            if should_exclude_path(env_file, target, exclude_folders):
-                continue
-            if _is_excluded_output_path(env_file, project_root, excluded_paths):
-                continue
-            resolved_env = _resolve_audit_file(
-                env_file,
-                project_root,
-                rejected_sources=rejected_sources,
-                report_rejection=not env_file.is_symlink(),
-            )
-            if resolved_env is not None:
-                discovered.append(resolved_env)
+        import os
+        from skylos.core.file_discovery import exclusion_matcher
+
+        matcher = exclusion_matcher(target, exclude_folders)
+        for dirpath, dirnames, filenames in os.walk(target):
+            base = Path(dirpath)
+            dirnames[:] = [
+                d
+                for d in dirnames
+                if not os.path.islink(os.path.join(dirpath, d))
+                and not matcher(base / d)
+            ]
+            for filename in filenames:
+                if not filename.startswith(".env"):
+                    continue
+                env_file = base / filename
+                if matcher(env_file):
+                    continue
+                if _is_excluded_output_path(env_file, project_root, excluded_paths):
+                    continue
+                resolved_env = _resolve_audit_file(
+                    env_file,
+                    project_root,
+                    rejected_sources=rejected_sources,
+                    report_rejection=not env_file.is_symlink(),
+                )
+                if resolved_env is not None:
+                    discovered.append(resolved_env)
     resolved_files: set[Path] = set()
     for file_path in discovered:
         if _is_excluded_output_path(file_path, project_root, excluded_paths):

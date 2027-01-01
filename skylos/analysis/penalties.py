@@ -520,29 +520,50 @@ def _coerce_line_set(value, fallback) -> set[int]:
 
 
 def _check_inline_ignore(def_obj, visitor):
-    suppression_lines = _coerce_line_set(
-        getattr(def_obj, "suppression_lines", None),
-        def_obj.line,
-    )
-    ignore_lines = _coerce_line_set(getattr(visitor, "ignore_lines", None), -1)
-    if suppression_lines & ignore_lines:
-        return _suppress(def_obj, "inline ignore comment")
-    rule_id = DEAD_CODE_RULE_BY_TYPE.get(def_obj.type)
+    raw_ignore = getattr(visitor, "ignore_lines", None)
     ignore_rules_by_line = getattr(visitor, "ignore_rules_by_line", None)
-    if rule_id and isinstance(ignore_rules_by_line, dict):
-        for line in suppression_lines:
-            if rule_id in ignore_rules_by_line.get(line, ()):
-                return _suppress(def_obj, "inline ignore comment", code=rule_id)
-    noqa_codes_by_line = getattr(visitor, "noqa_codes_by_line", None) or {}
-    if not isinstance(noqa_codes_by_line, dict):
-        noqa_codes_by_line = {}
-    noqa_codes = None
-    for line in sorted(suppression_lines):
-        if line in noqa_codes_by_line:
-            noqa_codes = noqa_codes_by_line[line]
-            break
-    if noqa_codes is None:
+    noqa_codes_by_line = getattr(visitor, "noqa_codes_by_line", None)
+    if not raw_ignore and not ignore_rules_by_line and not noqa_codes_by_line:
         return None
+    raw_suppression = getattr(def_obj, "suppression_lines", None)
+    if raw_suppression is None:
+        if isinstance(raw_ignore, (set, frozenset)):
+            if def_obj.line in raw_ignore:
+                return _suppress(def_obj, "inline ignore comment")
+        elif raw_ignore is not None and def_obj.line in _coerce_line_set(
+            raw_ignore, -1
+        ):
+            return _suppress(def_obj, "inline ignore comment")
+        rule_id = DEAD_CODE_RULE_BY_TYPE.get(def_obj.type)
+        if rule_id and isinstance(ignore_rules_by_line, dict):
+            if rule_id in ignore_rules_by_line.get(def_obj.line, ()):
+                return _suppress(def_obj, "inline ignore comment", code=rule_id)
+        if not isinstance(noqa_codes_by_line, dict) or def_obj.line not in noqa_codes_by_line:
+            return None
+        noqa_codes = noqa_codes_by_line[def_obj.line]
+    else:
+        suppression_lines = _coerce_line_set(raw_suppression, def_obj.line)
+        ignore_lines = (
+            raw_ignore
+            if isinstance(raw_ignore, (set, frozenset))
+            else _coerce_line_set(raw_ignore, -1)
+        )
+        if suppression_lines & ignore_lines:
+            return _suppress(def_obj, "inline ignore comment")
+        rule_id = DEAD_CODE_RULE_BY_TYPE.get(def_obj.type)
+        if rule_id and isinstance(ignore_rules_by_line, dict):
+            for line in suppression_lines:
+                if rule_id in ignore_rules_by_line.get(line, ()):
+                    return _suppress(def_obj, "inline ignore comment", code=rule_id)
+        if not isinstance(noqa_codes_by_line, dict) or not noqa_codes_by_line:
+            return None
+        noqa_codes = None
+        for line in sorted(suppression_lines):
+            if line in noqa_codes_by_line:
+                noqa_codes = noqa_codes_by_line[line]
+                break
+        if noqa_codes is None:
+            return None
     if not noqa_codes:
         return _suppress(def_obj, "inline ignore comment", code="noqa")
     matching_codes = _NOQA_DEAD_CODE_CODES_BY_TYPE.get(def_obj.type, set())
@@ -609,18 +630,33 @@ def _check_configured_entrypoint(def_obj, analyzer, cfg):
 
 def _check_hard_entrypoint(def_obj):
     if def_obj.simple_name in HARD_ENTRYPOINTS:
-        if Path(str(def_obj.filename)).name == "__main__.py":
+        fname = str(def_obj.filename)
+        if fname.endswith("__main__.py") and Path(fname).name == "__main__.py":
             return _suppress(def_obj, "__main__ entrypoint")
     return None
 
 
 def _check_non_library_path(def_obj, analyzer, cfg):
     extra_dirs = (cfg or {}).get("non_library_dirs", None)
-    non_library_kind = get_non_library_dir_kind(
-        def_obj.filename,
-        getattr(analyzer, "_project_root", None),
-        extra_dirs=extra_dirs,
-    )
+    cache = getattr(analyzer, "_non_library_dir_cache", None)
+    if cache is None and analyzer is not None:
+        try:
+            cache = {}
+            analyzer._non_library_dir_cache = cache
+        except AttributeError:
+            cache = None
+    fname = str(def_obj.filename)
+    cache_key = (fname, tuple(sorted(extra_dirs.items())) if isinstance(extra_dirs, dict) else None)
+    if cache is not None and cache_key in cache:
+        non_library_kind = cache[cache_key]
+    else:
+        non_library_kind = get_non_library_dir_kind(
+            def_obj.filename,
+            getattr(analyzer, "_project_root", None),
+            extra_dirs=extra_dirs,
+        )
+        if cache is not None:
+            cache[cache_key] = non_library_kind
     if non_library_kind == "test" and _proven_go_test_helper(def_obj, analyzer, cfg):
         return None
     if non_library_kind and def_obj.type in (
@@ -760,6 +796,8 @@ def _is_gunicorn_config_path(filename):
 
 
 def _check_gunicorn_config(def_obj):
+    if "gunicorn" not in str(def_obj.filename).lower():
+        return None
     if not _is_gunicorn_config_path(def_obj.filename):
         return None
     if not _is_likely_module_level(def_obj):
@@ -773,15 +811,19 @@ def _check_gunicorn_config(def_obj):
     return None
 
 
-def _check_django_drf_structural(def_obj, framework, analyzer=None):
-    detected = getattr(framework, "detected_frameworks", set())
-    simple_name = def_obj.simple_name
-    _DJANGO_DRF_FRAMEWORKS = {
+_DJANGO_DRF_FRAMEWORKS = frozenset(
+    {
         "django",
         "rest_framework",
         "django_filters",
         "marshmallow",
     }
+)
+
+
+def _check_django_drf_structural(def_obj, framework, analyzer=None):
+    detected = getattr(framework, "detected_frameworks", set())
+    simple_name = def_obj.simple_name
 
     if def_obj.type == "class" and simple_name == "Meta":
         if "." in def_obj.name and detected & _DJANGO_DRF_FRAMEWORKS:
@@ -907,32 +949,34 @@ def _is_django_migration_class(def_obj, framework):
     return "django" in detected or "/migrations/" in filename
 
 
+_DJANGO_CHECKS = (
+    (DJANGO_MODEL_METHODS, DJANGO_MODEL_BASES, "model"),
+    (DJANGO_VIEW_METHODS, DJANGO_VIEW_BASES, None),
+    (DJANGO_ADMIN_METHODS, DJANGO_ADMIN_BASES, None),
+    (DJANGO_FORM_METHODS, DJANGO_FORM_BASES, "form"),
+    (DJANGO_COMMAND_METHODS, DJANGO_COMMAND_BASES, "command"),
+    (DJANGO_APPCONFIG_METHODS, DJANGO_APPCONFIG_BASES, None),
+    (DJANGO_MIDDLEWARE_METHODS, DJANGO_MIDDLEWARE_BASES, None),
+)
+
+
 def _check_django_methods(def_obj, framework, analyzer=None):
     detected = getattr(framework, "detected_frameworks", set())
     simple_name = def_obj.simple_name
 
-    _DJANGO_CHECKS = [
-        (DJANGO_MODEL_METHODS, DJANGO_MODEL_BASES, "model"),
-        (DJANGO_VIEW_METHODS, DJANGO_VIEW_BASES, None),
-        (DJANGO_ADMIN_METHODS, DJANGO_ADMIN_BASES, None),
-        (DJANGO_FORM_METHODS, DJANGO_FORM_BASES, "form"),
-        (DJANGO_COMMAND_METHODS, DJANGO_COMMAND_BASES, "command"),
-        (DJANGO_APPCONFIG_METHODS, DJANGO_APPCONFIG_BASES, None),
-        (DJANGO_MIDDLEWARE_METHODS, DJANGO_MIDDLEWARE_BASES, None),
-    ]
-
-    for methods, bases, family in _DJANGO_CHECKS:
-        if simple_name not in methods or def_obj.type != "method":
-            continue
-        status = None
-        if family is not None:
-            status = django_method_hook(def_obj, analyzer)
-        if status is True:
-            return _suppress(def_obj, "Django framework hook")
-        if status is False:
-            continue
-        if "django" in detected and has_base_class(def_obj, bases, framework):
-            return _suppress(def_obj)
+    if def_obj.type == "method":
+        for methods, bases, family in _DJANGO_CHECKS:
+            if simple_name not in methods:
+                continue
+            status = None
+            if family is not None:
+                status = django_method_hook(def_obj, analyzer)
+            if status is True:
+                return _suppress(def_obj, "Django framework hook")
+            if status is False:
+                continue
+            if "django" in detected and has_base_class(def_obj, bases, framework):
+                return _suppress(def_obj)
 
     if def_obj.type == "method" and simple_name.startswith("clean_"):
         status = django_hook_ancestry(def_obj, analyzer, "form")
@@ -1210,20 +1254,26 @@ def _check_abstract_overrides(def_obj, analyzer, framework):
     simple_name = def_obj.simple_name
     parts = def_obj.name.split(".")
 
-    abstract_methods = {
-        **getattr(analyzer, "_global_abstract_methods", {}),
-        **getattr(framework, "abstract_methods", {}),
-    }
+    global_abstract = getattr(analyzer, "_global_abstract_methods", None) or {}
+    local_abstract = getattr(framework, "abstract_methods", None) or {}
     method_name = parts[-1]
-    for part in parts[:-1]:
-        if part in abstract_methods and method_name in abstract_methods[part]:
-            return _suppress(def_obj, f"Abstract method declaration in {part}")
+    if global_abstract or local_abstract:
+        for part in parts[:-1]:
+            methods = local_abstract.get(part)
+            if methods is None:
+                methods = global_abstract.get(part)
+            if methods and method_name in methods:
+                return _suppress(def_obj, f"Abstract method declaration in {part}")
+
+    global_protocols = getattr(analyzer, "_global_protocol_classes", None) or ()
+    local_protocols = getattr(framework, "protocol_classes", None) or ()
 
     if simple_name in PROTOCOL_METHOD_TO_BASES:
         candidate_bases = PROTOCOL_METHOD_TO_BASES[simple_name]
-        protocol_classes = set(getattr(analyzer, "_global_protocol_classes", set()))
-        protocol_classes.update(getattr(framework, "protocol_classes", set()))
-        candidate_bases = candidate_bases - protocol_classes
+        if global_protocols or local_protocols:
+            candidate_bases = candidate_bases - set(global_protocols) - set(
+                local_protocols
+            )
         if has_base_class(def_obj, candidate_bases, framework):
             return _suppress(def_obj, "protocol/ABC override", code="protocol_override")
 
@@ -1236,11 +1286,9 @@ def _check_abstract_overrides(def_obj, analyzer, framework):
             class_def = indexes.classes_by_name.get(class_name)
         if class_def and getattr(class_def, "base_classes", None):
             has_external_base = False
-            protocol_classes = set(getattr(analyzer, "_global_protocol_classes", set()))
-            protocol_classes.update(getattr(framework, "protocol_classes", set()))
             for base_name in class_def.base_classes:
                 base_simple = base_name.split(".")[-1]
-                if base_simple in protocol_classes:
+                if base_simple in global_protocols or base_simple in local_protocols:
                     continue
                 for dobj in indexes.methods_by_owner_and_name.get(
                     (base_simple, method_name), ()
@@ -1294,10 +1342,16 @@ _TRAITLETS_MAGIC_RE = re.compile(r"^_(?P<trait>[A-Za-z_]\w*?)_(?:default|changed
 def _check_traitlets_hooks(def_obj, analyzer):
     if def_obj.type != "method" or "." not in def_obj.name:
         return None
-    graph = project_class_graph(analyzer)
     decorators = getattr(def_obj, "decorators", None)
     if not isinstance(decorators, (list, tuple)):
         decorators = ()
+    simple_name = def_obj.simple_name
+    may_be_magic = simple_name.startswith("_") and (
+        simple_name.endswith("_default") or simple_name.endswith("_changed")
+    )
+    if not decorators and not may_be_magic:
+        return None
+    graph = project_class_graph(analyzer)
     for decorator in decorators:
         resolved = graph.resolve_reference(def_obj.filename, str(decorator))
         parts = resolved.split(".")
@@ -1308,7 +1362,9 @@ def _check_traitlets_hooks(def_obj, analyzer):
         ):
             return _suppress(def_obj, f"traitlets @{parts[-1]} handler")
 
-    match = _TRAITLETS_MAGIC_RE.match(def_obj.simple_name)
+    if not may_be_magic:
+        return None
+    match = _TRAITLETS_MAGIC_RE.match(simple_name)
     if not match:
         return None
     owner = graph.owner_class(def_obj)
@@ -1376,11 +1432,35 @@ def _check_drf_inherited_hooks(def_obj, analyzer):
     return None
 
 
+_DEFAULT_SOFT_PATTERNS = SOFT_PATTERNS
+_SOFT_PATTERN_PREFIXES = tuple(
+    pattern[:-1]
+    for pattern, _red, _ctx in SOFT_PATTERNS
+    if pattern.endswith("*") and "*" not in pattern[:-1] and "?" not in pattern and "[" not in pattern
+)
+_SOFT_PATTERN_SUFFIXES = tuple(
+    pattern[1:]
+    for pattern, _red, _ctx in SOFT_PATTERNS
+    if pattern.startswith("*") and "*" not in pattern[1:] and "?" not in pattern and "[" not in pattern
+)
+_SOFT_PATTERNS_SIMPLE_ONLY = (
+    len(_SOFT_PATTERN_PREFIXES) + len(_SOFT_PATTERN_SUFFIXES) == len(SOFT_PATTERNS)
+)
+
+
 def _check_soft_patterns(def_obj, visitor, framework):
+    simple_name = def_obj.simple_name
+    if (
+        _SOFT_PATTERNS_SIMPLE_ONLY
+        and SOFT_PATTERNS is _DEFAULT_SOFT_PATTERNS
+        and not simple_name.startswith(_SOFT_PATTERN_PREFIXES)
+        and not simple_name.endswith(_SOFT_PATTERN_SUFFIXES)
+    ):
+        return None
     detected = getattr(framework, "detected_frameworks", set())
     reduction = 0
     for pattern, red, context in SOFT_PATTERNS:
-        if not matches_pattern(def_obj.simple_name, pattern):
+        if not matches_pattern(simple_name, pattern):
             continue
         if context == "test_file" and not visitor.is_test_file:
             red = red // 4
@@ -1449,23 +1529,26 @@ def _check_protocol_abc(def_obj, analyzer, framework):
     if def_obj.type == "method" and "." in def_obj.name:
         parts = def_obj.name.split(".")
         method_name = parts[-1]
-        abc_implementers = {
-            **getattr(analyzer, "_global_abc_implementers", {}),
-            **getattr(framework, "abc_implementers", {}),
-        }
-        abstract_methods = {
-            **getattr(analyzer, "_global_abstract_methods", {}),
-            **getattr(framework, "abstract_methods", {}),
-        }
-        for part in parts[:-1]:
-            if part in abc_implementers:
-                for parent_abc in abc_implementers[part]:
-                    if parent_abc in abstract_methods:
-                        if method_name in abstract_methods[parent_abc]:
-                            return _suppress(
-                                def_obj,
-                                f"Implements abstract method from {parent_abc}",
-                            )
+        global_impls = getattr(analyzer, "_global_abc_implementers", None) or {}
+        local_impls = getattr(framework, "abc_implementers", None) or {}
+        global_abs = getattr(analyzer, "_global_abstract_methods", None) or {}
+        local_abs = getattr(framework, "abstract_methods", None) or {}
+        if global_impls or local_impls:
+            for part in parts[:-1]:
+                parents = local_impls.get(part)
+                if parents is None:
+                    parents = global_impls.get(part)
+                if not parents:
+                    continue
+                for parent_abc in parents:
+                    methods = local_abs.get(parent_abc)
+                    if methods is None:
+                        methods = global_abs.get(parent_abc)
+                    if methods and method_name in methods:
+                        return _suppress(
+                            def_obj,
+                            f"Implements abstract method from {parent_abc}",
+                        )
 
     if def_obj.type == "method" and "." in def_obj.name:
         parts = def_obj.name.split(".")
@@ -1761,14 +1844,31 @@ def _apply_standard_reductions(def_obj, analyzer, visitor, framework, confidence
     return confidence
 
 
+def _abstract_method_name_set(analyzer):
+    abstract_methods = getattr(analyzer, "_global_abstract_methods", None)
+    if not abstract_methods:
+        return frozenset()
+    cached = getattr(analyzer, "_global_abstract_method_names_cache", None)
+    if cached is not None and cached[0] is abstract_methods and cached[1] == len(abstract_methods):
+        return cached[2]
+    names = frozenset(
+        name for methods in abstract_methods.values() for name in methods
+    )
+    try:
+        analyzer._global_abstract_method_names_cache = (
+            abstract_methods,
+            len(abstract_methods),
+            names,
+        )
+    except AttributeError:
+        pass
+    return names
+
+
 def _check_heuristic_refs(def_obj, analyzer, confidence):
     if def_obj.type == "method" and confidence > 0:
-        method_name = def_obj.simple_name
-        abstract_methods = getattr(analyzer, "_global_abstract_methods", {})
-        for abc_class, methods in abstract_methods.items():
-            if method_name in methods:
-                confidence -= 40
-                break
+        if def_obj.simple_name in _abstract_method_name_set(analyzer):
+            confidence -= 40
 
     if def_obj.type == "method" and "." in def_obj.name:
         parts = def_obj.name.split(".")

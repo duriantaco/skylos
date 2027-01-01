@@ -14,9 +14,69 @@ from typing import Any
 from uuid import uuid4
 
 DEFAULT_MAX_JSON_CACHE_BYTES = 2_000_000
+DEFAULT_MAX_SOURCE_BYTES = 2_000_000
 PROJECT_CACHE_LOCK_TIMEOUT_SECONDS = 1.0
 PROJECT_CACHE_LOCK_POLL_SECONDS = 0.01
 PROJECT_CACHE_LOCK_STALE_SECONDS = 3600.0
+
+
+def source_file_max_bytes(default: int = DEFAULT_MAX_SOURCE_BYTES) -> int:
+    raw = os.environ.get("SKYLOS_MAX_FILE_BYTES", "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def read_bytes_no_symlink(
+    path: str | Path,
+    *,
+    max_bytes: int,
+) -> bytes | None:
+    if max_bytes < 0:
+        return None
+    try:
+        if Path(path).is_symlink():
+            return None
+    except OSError:
+        return None
+
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+
+    fd: int | None = None
+    try:
+        fd = os.open(  # skylos: ignore[SKY-D215] caller supplies guarded source/cache path
+            path, flags
+        )
+        stat_result = os.fstat(fd)
+        if not stat.S_ISREG(stat_result.st_mode):
+            return None
+        if stat_result.st_size > max_bytes:
+            return None
+        with os.fdopen(fd, "rb") as handle:
+            fd = None
+            data = handle.read(max_bytes + 1)
+    except OSError:
+        return None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    if len(data) > max_bytes:
+        return None
+    return data
 
 
 UTF8_BOM = "\ufeff"

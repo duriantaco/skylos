@@ -72,11 +72,17 @@ def _plain_class(node: ast.ClassDef) -> bool:
 
 
 def bind_classes(index: SourceIndex, definitions: Any) -> None:
-    locations = {
-        (Path(d.filename).resolve(), d.line, d.simple_name, d.type): (key, d)
-        for key, d in definitions.items()
-        if d.type in {"class", "method"}
-    }
+    resolved_cache: dict[str, Path] = {}
+    locations = {}
+    for key, d in definitions.items():
+        if d.type not in {"class", "method"}:
+            continue
+        raw = str(d.filename)
+        path = resolved_cache.get(raw)
+        if path is None:
+            path = Path(raw).resolve()
+            resolved_cache[raw] = path
+        locations[(path, d.line, d.simple_name, d.type)] = (key, d)
     for module in index.modules.values():
         counts = bound_names(module.tree.body).counts
         for node in module.tree.body:

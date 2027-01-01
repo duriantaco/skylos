@@ -4,7 +4,10 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 from skylos.deadcode._reachability_bindings import argument_nodes, bound_names
-from skylos.deadcode._registration_common import _FUNCTION_NODES, _resolved
+from skylos.deadcode._registration_common import _FUNCTION_NODES
+
+
+_SKIP_CTX_TYPES = frozenset({ast.Load, ast.Store, ast.Del})
 
 
 class _RegistrationSourceIndex:
@@ -20,13 +23,15 @@ class _RegistrationSourceIndex:
         self.function_modules = {}
         self.definitions_by_location = {}
         self.module_paths = {}
-        resolved_files = {}
+        resolved_files: dict[str, str] = {}
         for definition in definitions.values():
             if getattr(definition, "type", None) in {"class", "function", "method"}:
-                location = (
-                    _resolved(Path(definition.filename), resolved_files),
-                    definition.line,
-                )
+                raw_name = str(definition.filename)
+                file_key = resolved_files.get(raw_name)
+                if file_key is None:
+                    file_key = str(Path(raw_name).resolve())
+                    resolved_files[raw_name] = file_key
+                location = (file_key, definition.line)
                 self.definitions_by_location.setdefault(location, []).append(definition)
         for file_key, parsed in self.files.items():
             self.file_for_node[parsed.tree] = file_key
@@ -48,10 +53,18 @@ class _RegistrationSourceIndex:
             if isinstance(node, _FUNCTION_NODES):
                 module_functions[node.name] = node
 
-        def index(node, prefix=""):
+        parents = self.parents
+        file_for_node = self.file_for_node
+        skip_ctx = _SKIP_CTX_TYPES
+        defs_by_loc = self.definitions_by_location
+        stack = [(parsed.tree, "")]
+        while stack:
+            node, prefix = stack.pop()
             for child in ast.iter_child_nodes(node):
-                self.parents[child] = node
-                self.file_for_node[child] = file_key
+                if type(child) in skip_ctx:
+                    continue
+                parents[child] = node
+                file_for_node[child] = file_key
                 qualified = prefix
                 if isinstance(child, (*_FUNCTION_NODES, ast.ClassDef)):
                     if isinstance(child, _FUNCTION_NODES):
@@ -60,17 +73,14 @@ class _RegistrationSourceIndex:
                         qualified = f"{prefix}.{child.name}"
                     else:
                         qualified = child.name
-                    for definition in self.definitions_by_location.get(
-                        (file_key, child.lineno), ()
-                    ):
+                    for definition in defs_by_loc.get((file_key, child.lineno), ()):
                         suffix = "." + qualified
                         if definition.name.endswith(suffix):
                             identities.add(definition.name[: -len(suffix)])
                         elif definition.simple_name == child.name:
                             identities.add(definition.name.rsplit(".", 1)[0])
-                index(child, qualified)
+                stack.append((child, qualified))
 
-        index(parsed.tree)
         if len(identities) == 1:
             self.modules[file_key] = next(iter(identities))
         else:

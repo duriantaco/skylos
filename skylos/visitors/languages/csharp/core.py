@@ -484,6 +484,9 @@ def _field_defs(
         for match in _TYPE_RE.finditer(masked)
         if "StructLayout" in _attribute_names(match.group("attrs"))
     }
+    line_starts = _build_line_starts(source)
+    shadow_cache: dict[tuple[int, int], tuple[dict, dict]] = {}
+    ref_text = reference_mask if reference_mask is not None else masked
     for match in _FIELD_RE.finditer(masked):
         owner_range = _containing_type_range(type_ranges, match.start())
         if (
@@ -499,7 +502,7 @@ def _field_defs(
                 f"{owner_range[2]}.{name}",
                 "variable",
                 file_path,
-                _line_for_offset(source, offset),
+                _line_for_offset_indexed(line_starts, offset),
             )
             definition.is_exported = bool(
                 re.search(r"\b(public|protected|internal)\b", match.group("mods"))
@@ -508,10 +511,11 @@ def _field_defs(
                 definition.is_exported
                 or owner_range[2].rsplit(".", 1)[-1] in layout_types
                 or _has_field_use(
-                    reference_mask if reference_mask is not None else masked,
+                    ref_text,
                     owner_range,
                     name,
                     offset,
+                    shadow_cache=shadow_cache,
                 )
             ):
                 definition.references = 1
@@ -519,16 +523,59 @@ def _field_defs(
     return defs
 
 
+def _build_class_shadow_maps(
+    masked: str, owner_range: _TypeRange
+) -> tuple[dict[str, list[tuple[int, int, int, int]]], dict[str, list[tuple[int, int]]]]:
+    param_shadows: dict[str, list[tuple[int, int, int, int]]] = {}
+    local_shadows: dict[str, list[tuple[int, int]]] = {}
+    for match in _METHOD_RE.finditer(masked, owner_range[0] + 1, owner_range[1]):
+        if not _is_direct_member(masked, owner_range, match.start()):
+            continue
+        parameter_start, parameter_end = match.span("params")
+        body_start = match.end() - 1
+        if masked[body_start] == "{":
+            body_end = matching_brace(masked, body_start)
+        else:
+            body_end = _declaration_semicolon(masked, body_start)
+        if body_end is None or body_end == -1:
+            continue
+        for pname in _parameter_names(match.group("params")):
+            param_shadows.setdefault(pname, []).append(
+                (parameter_start, parameter_end, body_start, body_end)
+            )
+        if masked[body_start] != "{":
+            continue
+        for declaration in _FIELD_RE.finditer(masked, body_start + 1, body_end):
+            if declaration.group("type") in _NON_TYPE_STATEMENT_WORDS:
+                continue
+            for local_name, offset in _field_declarators(masked, declaration):
+                scope_end = _containing_block_end(masked, body_start, offset)
+                if scope_end is not None:
+                    local_shadows.setdefault(local_name, []).append((offset, scope_end))
+    return param_shadows, local_shadows
+
+
 def _has_field_use(
     masked: str,
     owner_range: _TypeRange,
     name: str,
     declaration_offset: int,
+    *,
+    shadow_cache: dict[tuple[int, int], tuple[dict, dict]] | None = None,
 ) -> bool:
     body_start = owner_range[0] + 1
     body = masked[body_start : owner_range[1]]
-    parameter_shadows = _parameter_shadow_ranges(masked, owner_range, name)
-    local_shadows = _local_shadow_ranges(masked, owner_range, name)
+    if shadow_cache is not None:
+        cache_key = (owner_range[0], owner_range[1])
+        cached = shadow_cache.get(cache_key)
+        if cached is None:
+            cached = _build_class_shadow_maps(masked, owner_range)
+            shadow_cache[cache_key] = cached
+        parameter_shadows = cached[0].get(name, ())
+        local_shadows = cached[1].get(name, ())
+    else:
+        parameter_shadows = _parameter_shadow_ranges(masked, owner_range, name)
+        local_shadows = _local_shadow_ranges(masked, owner_range, name)
     for match in re.finditer(rf"\b{re.escape(name)}\b", body, re.ASCII):
         offset = body_start + match.start()
         if offset == declaration_offset:
@@ -1089,6 +1136,24 @@ def _is_direct_member(masked: str, owner_range: _TypeRange, offset: int) -> bool
 
 def _is_exported(modifiers: str) -> bool:
     return bool(re.search(r"\b(public|protected)\b", modifiers or ""))
+
+
+def _build_line_starts(source: str) -> list[int]:
+    starts = [0]
+    pos = 0
+    while True:
+        idx = source.find("\n", pos)
+        if idx == -1:
+            break
+        starts.append(idx + 1)
+        pos = idx + 1
+    return starts
+
+
+def _line_for_offset_indexed(line_starts: list[int], offset: int) -> int:
+    from bisect import bisect_right
+
+    return bisect_right(line_starts, max(offset, 0))
 
 
 def _line_for_offset(source: str, offset: int) -> int:

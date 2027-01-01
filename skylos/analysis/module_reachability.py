@@ -197,7 +197,14 @@ class ModuleReachabilityAnalyzer:
             )
             return set()
 
+        modules_by_root: Dict[str, List[str]] = defaultdict(list)
+        if self._dynamic_import_modules:
+            for mod in self.all_modules:
+                modules_by_root[mod.split(".", 1)[0]].append(mod)
+
+        expanded_dynamic_roots: Set[str] = set()
         reachable: Set[str] = set()
+        enqueued: Set[str] = set(self.entry_points)
         queue = list(self.entry_points)
 
         while queue:
@@ -207,19 +214,32 @@ class ModuleReachabilityAnalyzer:
             reachable.add(current)
 
             for target in self.graph.get(current, set()):
-                if target not in reachable:
+                if target not in enqueued:
+                    enqueued.add(target)
                     queue.append(target)
 
-            current_root = current.split(".")[0]
-            if current_root in (self._dynamic_import_modules or set()):
-                for mod in self.all_modules:
-                    if mod.split(".")[0] == current_root and mod not in reachable:
-                        queue.append(mod)
+            if self._dynamic_import_modules:
+                current_root = current.split(".", 1)[0]
+                if (
+                    current_root in self._dynamic_import_modules
+                    and current_root not in expanded_dynamic_roots
+                ):
+                    expanded_dynamic_roots.add(current_root)
+                    for mod in modules_by_root.get(current_root, ()):
+                        if mod not in enqueued:
+                            enqueued.add(mod)
+                            queue.append(mod)
 
-            for pkg in self._getattr_packages:
-                if current.startswith(pkg + ".") or current == pkg:
-                    if pkg not in reachable:
-                        queue.append(pkg)
+            if self._getattr_packages:
+                if current in self._getattr_packages and current not in enqueued:
+                    enqueued.add(current)
+                    queue.append(current)
+                prefix = current
+                while "." in prefix:
+                    prefix = prefix.rsplit(".", 1)[0]
+                    if prefix in self._getattr_packages and prefix not in enqueued:
+                        enqueued.add(prefix)
+                        queue.append(prefix)
 
         unreachable = self.all_modules - reachable
         if unreachable:

@@ -96,14 +96,19 @@ def is_non_production_python(filename, project_root=None) -> bool:
 
 def is_non_production_function_scope(context) -> bool:
     """Function metrics judge shipped code, as the design and size rules do."""
-    filename = context.get("filename") if isinstance(context, dict) else None
+    if not isinstance(context, dict):
+        return False
+    filename = context.get("filename")
     if not filename:
         return False
     root = context.get("project_root")
-    # Scope depends on current source, pytest configuration and package
-    # declarations. A path-only cache survives changes to all of those.
-    # The underlying source/config readers already cache by file metadata.
-    return is_non_production_python(filename, root)
+    cache_key = (filename, root)
+    cached = context.get("_non_production_scope_cache")
+    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == cache_key:
+        return cached[1]
+    result = is_non_production_python(filename, root)
+    context["_non_production_scope_cache"] = (cache_key, result)
+    return result
 
 
 def is_sample_or_build_python(filename, project_root=None) -> bool:

@@ -21,10 +21,11 @@ from skylos.deadcode._registration_common import (
     _decorator_reference,
     _first_param,
     _import_aliases,
+    _iter_all_statements,
     _own_body_nodes,
     _resolved,
 )
-from skylos.deadcode.python_ast import ParsedPythonFile
+from skylos.deadcode.python_ast import ParsedPythonFile, parsed_source
 from skylos.visitors.framework_aware import (
     ROUTE_METHODS,
     WRAPPER_DECORATOR_MODULES,
@@ -174,6 +175,23 @@ def _project_tops(module_names: dict[str, str], root: Path | None) -> set[str]:
     return tops
 
 
+def _is_simple_value_expr(expr: ast.AST | None) -> bool:
+    if expr is None or isinstance(expr, (ast.Constant, ast.Name, ast.Attribute)):
+        return True
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        return all(
+            isinstance(item, (ast.Constant, ast.Name, ast.Attribute))
+            for item in expr.elts
+        )
+    if isinstance(expr, ast.Dict):
+        return all(
+            (k is None or isinstance(k, (ast.Constant, ast.Name)))
+            and isinstance(v, (ast.Constant, ast.Name, ast.Attribute))
+            for k, v in zip(expr.keys, expr.values)
+        )
+    return False
+
+
 def _module_local_names(tree: ast.Module) -> set[str]:
     names = set()
     for stmt in tree.body:
@@ -181,6 +199,22 @@ def _module_local_names(tree: ast.Module) -> set[str]:
             names.add(stmt.name)
             continue
         if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            continue
+        if (
+            isinstance(stmt, ast.Assign)
+            and all(isinstance(target, ast.Name) for target in stmt.targets)
+            and _is_simple_value_expr(stmt.value)
+        ):
+            for target in stmt.targets:
+                names.add(target.id)
+            continue
+        if (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and _is_simple_value_expr(stmt.value)
+            and _is_simple_value_expr(stmt.annotation)
+        ):
+            names.add(stmt.target.id)
             continue
         for node in ast.walk(stmt):
             if isinstance(node, _FUNCTION_NODES):
@@ -304,33 +338,52 @@ def _mentions(node: ast.AST, names: set[str]) -> bool:
     return False
 
 
-def _registers_parameter(
-    node: ast.FunctionDef | ast.AsyncFunctionDef, scope: _Scope, state: _State
-) -> bool:
-    param = _first_param(node)
-    if param is None:
-        return False
+def _carrier_names_and_decorators(
+    node: ast.FunctionDef | ast.AsyncFunctionDef, param: str
+) -> tuple[set[str], list[tuple[ast.AST, bool]]]:
     carriers = {param}
+    candidates: list[tuple[ast.AST, bool]] = []
     for stmt in node.body:
         if isinstance(stmt, _FUNCTION_NODES) and _mentions(stmt, {param}):
             carriers.add(stmt.name)
-            for decorator in stmt.decorator_list:
-                if _is_registration_expression(
-                    decorator, scope, state, applied_bare=False
-                ):
-                    return True
+            candidates.extend((decorator, False) for decorator in stmt.decorator_list)
+    return carriers, candidates
+
+
+def _registration_candidates(
+    node: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> list[tuple[ast.AST, bool]]:
+    """Collect expressions that could register ``node``'s first parameter."""
+    param = _first_param(node)
+    if param is None:
+        return []
+    carriers, candidates = _carrier_names_and_decorators(node, param)
     for child in _own_body_nodes(node):
         if not isinstance(child, ast.Call) or not child.args:
             continue
         first = child.args[0]
-        if not isinstance(first, ast.Name) or first.id not in carriers:
-            continue
-        if _is_registration_expression(
-            child.func,
-            scope,
-            state,
-            applied_bare=not isinstance(child.func, ast.Call),
-        ):
+        if isinstance(first, ast.Name) and first.id in carriers:
+            candidates.append((child.func, not isinstance(child.func, ast.Call)))
+    return candidates
+
+
+def _forwarding_candidates(
+    node: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> list[tuple[ast.AST, bool]]:
+    candidates = _registration_candidates(node)
+    returned = _returned_local_function_names(node)
+    if returned:
+        for stmt in node.body:
+            if isinstance(stmt, _FUNCTION_NODES) and stmt.name in returned:
+                candidates.extend(_registration_candidates(stmt))
+    return candidates
+
+
+def _registers_parameter(
+    node: ast.FunctionDef | ast.AsyncFunctionDef, scope: _Scope, state: _State
+) -> bool:
+    for expr, applied_bare in _registration_candidates(node):
+        if _is_registration_expression(expr, scope, state, applied_bare=applied_bare):
             return True
     return False
 
@@ -338,13 +391,9 @@ def _registers_parameter(
 def _forwards_registration(
     node: ast.FunctionDef | ast.AsyncFunctionDef, scope: _Scope, state: _State
 ) -> bool:
-    if _registers_parameter(node, scope, state):
-        return True
-    returned = _returned_local_function_names(node)
-    for stmt in node.body:
-        if isinstance(stmt, _FUNCTION_NODES) and stmt.name in returned:
-            if _registers_parameter(stmt, scope, state):
-                return True
+    for expr, applied_bare in _forwarding_candidates(node):
+        if _is_registration_expression(expr, scope, state, applied_bare=applied_bare):
+            return True
     return False
 
 
@@ -381,10 +430,10 @@ def find_external_decorator_targets(
 ) -> list[Any]:
     if not module_names:
         return []
-    resolved_files: dict[Path, str] = {}
+    resolved_files: dict[str, str] = {}
     modules_by_file = {}
     for path, name in module_names.items():
-        modules_by_file[_resolved(Path(path), resolved_files)] = name
+        modules_by_file[_resolved(path, resolved_files)] = name
     state = _State(project_tops=_project_tops(module_names, root))
 
     scopes = []
@@ -407,18 +456,31 @@ def find_external_decorator_targets(
             if isinstance(stmt, _FUNCTION_NODES) and _is_registration_decorator(stmt):
                 state.forwarding.add(f"{scope.module}.{stmt.name}")
     seeded = set(state.forwarding)
+    candidate_functions: list[tuple[str, _Scope, list[tuple[ast.AST, bool]]]] = []
+    for scope in scopes:
+        for stmt in scope.parsed.tree.body:
+            if not isinstance(stmt, _FUNCTION_NODES):
+                continue
+            qualified = f"{scope.module}.{stmt.name}"
+            if qualified in state.forwarding:
+                continue
+            candidates = _forwarding_candidates(stmt)
+            if candidates:
+                candidate_functions.append((qualified, scope, candidates))
+
     for _ in range(_MAX_FORWARDING_ROUNDS):
         added = False
-        for scope in scopes:
-            for stmt in scope.parsed.tree.body:
-                if not isinstance(stmt, _FUNCTION_NODES):
-                    continue
-                qualified = f"{scope.module}.{stmt.name}"
-                if qualified in state.forwarding:
-                    continue
-                if _forwards_registration(stmt, scope, state):
-                    state.forwarding.add(qualified)
-                    added = True
+        remaining_candidates = []
+        for qualified, scope, candidates in candidate_functions:
+            if any(
+                _is_registration_expression(expr, scope, state, applied_bare=bare)
+                for expr, bare in candidates
+            ):
+                state.forwarding.add(qualified)
+                added = True
+            else:
+                remaining_candidates.append((qualified, scope, candidates))
+        candidate_functions = remaining_candidates
         if not added:
             break
     forwarding = state.forwarding - seeded
@@ -428,16 +490,19 @@ def find_external_decorator_targets(
         if getattr(defn, "type", None) not in {"function", "method"}:
             continue
         try:
-            path = Path(getattr(defn, "filename", ""))
+            filename = getattr(defn, "filename", "")
             line = int(getattr(defn, "line", 0) or 0)
         except (TypeError, ValueError):
             continue
-        defs_by_line.setdefault((_resolved(path, resolved_files), line), defn)
+        defs_by_line.setdefault((_resolved(filename, resolved_files), line), defn)
 
     targets: list[Any] = []
     seen: set[int] = set()
     for scope in scopes:
-        for node in ast.walk(scope.parsed.tree):
+        source = parsed_source(scope.parsed)
+        if source is not None and "@" not in source:
+            continue
+        for node in _iter_all_statements(scope.parsed.tree):
             if not isinstance(node, _FUNCTION_NODES) or not node.decorator_list:
                 continue
             for decorator in node.decorator_list:

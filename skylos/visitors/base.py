@@ -996,7 +996,24 @@ class Definition:
         return result
 
 
+_AST_TOKEN_TYPES = (
+    ast.expr_context,
+    ast.operator,
+    ast.unaryop,
+    ast.cmpop,
+    ast.boolop,
+)
+
+
 class Visitor(ast.NodeVisitor):
+    _visit_dispatch: dict[type, Any] = {}
+    _is_base_visitor: bool = True
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        cls._visit_dispatch = {}
+        cls._is_base_visitor = False
+
     def __init__(self, mod: str, file: Union[Path, str]) -> None:
         self.mod = mod
         self.file = file
@@ -1004,6 +1021,8 @@ class Visitor(ast.NodeVisitor):
         self._is_package_initializer = Path(file).name == "__init__.py"
         self._stub_binding_lines: dict[str, int] = {}
         self.defs = []
+        self._defs_by_name: dict[str, list[Definition]] = {}
+        self._source: str | None = None
         self.refs = []
         self.cls = None
         self.alias = {}
@@ -1150,31 +1169,30 @@ class Visitor(ast.NodeVisitor):
             self._stub_binding_lines[name] = line
             return
         found = False
-        for d in self.defs:
-            if d.name == name:
-                found = True
-                if d.python_local_owner != local_owner:
-                    d.python_local_owner = None
-                if d.python_class_owner != class_owner:
-                    d.python_class_owner = None
-                if (
-                    t == "import"
-                    and d.type == "import"
-                    and self.current_function_scope
-                ):
-                    self._local_import_collisions.add((d.line, d.simple_name))
-                if node is not None:
-                    d.node = node
-                for k, v in extra.items():
-                    if hasattr(d, k):
-                        if k == "suppression_lines":
-                            d.suppression_lines.update(v)
-                        else:
-                            setattr(d, k, v)
-                if t == "import" and name in self._conditional_import_targets:
-                    d.conditional_import = True
-                d.suppression_lines.add(line)
-                break
+        for d in self._defs_by_name.get(name, ()):
+            found = True
+            if d.python_local_owner != local_owner:
+                d.python_local_owner = None
+            if d.python_class_owner != class_owner:
+                d.python_class_owner = None
+            if (
+                t == "import"
+                and d.type == "import"
+                and self.current_function_scope
+            ):
+                self._local_import_collisions.add((d.line, d.simple_name))
+            if node is not None:
+                d.node = node
+            for k, v in extra.items():
+                if hasattr(d, k):
+                    if k == "suppression_lines":
+                        d.suppression_lines.update(v)
+                    else:
+                        setattr(d, k, v)
+            if t == "import" and name in self._conditional_import_targets:
+                d.conditional_import = True
+            d.suppression_lines.add(line)
+            break
         if not found:
             defn = Definition(name, t, self.file, line, node=node)
             defn.python_local_owner = local_owner
@@ -1185,6 +1203,7 @@ class Visitor(ast.NodeVisitor):
             if t == "import" and name in self._conditional_import_targets:
                 defn.conditional_import = True
             self.defs.append(defn)
+            self._defs_by_name.setdefault(name, []).append(defn)
 
             if defn.simple_name.startswith("__") and defn.simple_name.endswith("__"):
                 defn.is_dunder = True
@@ -1202,7 +1221,11 @@ class Visitor(ast.NodeVisitor):
         from skylos.rules.quality._protocols import type_checking_function_ids
         from skylos.visitors.typing_protocols import typing_protocol_bases
 
-        self._typing_protocol_bases = typing_protocol_bases(node, self.file)
+        source = self._source
+        if source is None or "Protocol" in source:
+            self._typing_protocol_bases = typing_protocol_bases(node, self.file)
+        else:
+            self._typing_protocol_bases = set()
 
         namespace_modules = {"inspect", "sys", "builtins"}
         self._package_namespace_provider = self._is_package_initializer and any(
@@ -1219,7 +1242,10 @@ class Visitor(ast.NodeVisitor):
         self.local_registration_decorators.update(
             collect_local_registration_decorators(node)
         )
-        self._type_checking_function_ids = type_checking_function_ids(node)
+        if source is None or "TYPE_CHECKING" in source:
+            self._type_checking_function_ids = type_checking_function_ids(node)
+        else:
+            self._type_checking_function_ids = set()
         self._module_shadows_getattr = _module_binds_name(node, "getattr")
         self._alternative_import_names = _module_alternative_import_names(node)
         self._module_wrapper_names = _module_wrapper_names(node)
@@ -1354,22 +1380,42 @@ class Visitor(ast.NodeVisitor):
             if owner in visited:
                 continue
             visited.add(owner)
-            if not any(d.name == owner for d in self.defs):
+            if not self._has_def_name(owner):
                 class_name, separator, method = owner.rpartition(".")
                 if separator and class_name in self.class_bases:
                     for base in self._module_import_class_mro(class_name)[1:]:
                         candidate = f"{base}.{method}"
-                        if any(d.name == candidate for d in self.defs):
+                        if self._has_def_name(candidate):
                             pending.append(candidate)
                             break
             self._resolve_module_import_loads(self._module_import_bindings, owner)
             pending.extend(self.call_graph.get(owner, ()))
+
+    def _has_def_name(self, name: str) -> bool:
+        names = getattr(self, "_def_names_index", None)
+        synced = getattr(self, "_def_names_synced", 0)
+        current_len = len(self.defs)
+        if names is None or current_len < synced:
+            names = {d.name for d in self.defs}
+            self._def_names_index = names
+            self._def_names_synced = current_len
+        elif current_len > synced:
+            for d in self.defs[synced:]:
+                names.add(d.name)
+            self._def_names_synced = current_len
+        return name in names
 
     def _module_import_class_mro(self, name: str, visiting=()) -> list[str]:
         from skylos.deadcode.signature_contracts import _merge_c3_mro
 
         if name in visiting or name not in self.class_bases:
             return []
+        memo = getattr(self, "_mro_memo", None)
+        if memo is None:
+            memo = {}
+            self._mro_memo = memo
+        if not visiting and name in memo:
+            return memo[name]
         parents = self.class_bases[name]
         sequences = []
         for parent in parents:
@@ -1381,7 +1427,10 @@ class Visitor(ast.NodeVisitor):
         merged = _merge_c3_mro(sequences)
         if merged is None:
             return []
-        return [name, *merged]
+        result = [name, *merged]
+        if not visiting:
+            memo[name] = result
+        return result
 
     def _credit_lazy_module_attributes(self, node: ast.Module) -> None:
         from skylos.deadcode.python_proofs import proven_lazy_exports
@@ -1399,9 +1448,7 @@ class Visitor(ast.NodeVisitor):
             local_name = name
             if self.mod:
                 local_name = f"{self.mod}.{name}"
-            shadowed_locally = self.qual(name) != target or any(
-                d.name == local_name for d in self.defs
-            )
+            shadowed_locally = self.qual(name) != target or self._has_def_name(local_name)
             if shadowed_locally and name not in self._shadowed_module_aliases:
                 continue
             self.first_read_lineno.setdefault(target, lineno)
@@ -1414,9 +1461,7 @@ class Visitor(ast.NodeVisitor):
     def qual(self, name: str) -> str:
         if name in self.alias:
             local_name = f"{self.mod}.{name}" if self.mod else name
-            if local_name in self._stub_binding_lines or any(
-                d.name == local_name for d in self.defs
-            ):
+            if local_name in self._stub_binding_lines or self._has_def_name(local_name):
                 return local_name
             return self.alias[name]
 
@@ -1425,7 +1470,7 @@ class Visitor(ast.NodeVisitor):
                 mod_candidate = f"{self.mod}.{name}"
             else:
                 mod_candidate = name
-            if any(d.name == mod_candidate for d in self.defs):
+            if self._has_def_name(mod_candidate):
                 return mod_candidate
 
         if self.mod:
@@ -1840,12 +1885,13 @@ class Visitor(ast.NodeVisitor):
             for candidate in candidates
         ):
             return True
-        return any(
-            d.name in candidates
-            and d.name != current_definition
-            and d.type != "import"
-            for d in self.defs
-        )
+        for candidate in candidates:
+            if candidate == current_definition:
+                continue
+            for d in self._defs_by_name.get(candidate, ()):
+                if d.type != "import":
+                    return True
+        return False
 
     def _resolve_alias_prefix(
         self, name: str, current_definition: str | None = None
@@ -1880,16 +1926,15 @@ class Visitor(ast.NodeVisitor):
         if self.cls:
             candidates.append(".".join(filter(None, [self.mod, self.cls, name])))
         candidates.append(f"{self.mod}.{name}" if self.mod else name)
-        latest_local_line = max(
-            (
-                max(getattr(definition, "suppression_lines", {definition.line}))
-                for definition in self.defs
-                if definition.name in candidates
-                and definition.name != current_definition
-                and definition.type != "import"
-            ),
-            default=-1,
-        )
+        latest_local_line = -1
+        for candidate in candidates:
+            if candidate == current_definition:
+                continue
+            for definition in self._defs_by_name.get(candidate, ()):
+                if definition.type != "import":
+                    line = max(getattr(definition, "suppression_lines", {definition.line}))
+                    if line > latest_local_line:
+                        latest_local_line = line
         latest_local_line = max(
             latest_local_line,
             max(
@@ -2171,10 +2216,9 @@ class Visitor(ast.NodeVisitor):
         if node.returns:
             return_type = self._annotation_to_string(node.returns)
             if return_type:
-                for d in self.defs:
-                    if d.name == qualified_name:
-                        d.return_type = return_type
-                        break
+                q_defs = self._defs_by_name.get(qualified_name)
+                if q_defs:
+                    q_defs[0].return_type = return_type
 
         previous_binding_owner = self._binding_scope_owner
         previous_class_owner = self._binding_class_owner
@@ -2186,19 +2230,16 @@ class Visitor(ast.NodeVisitor):
         self._binding_class_owner = previous_class_owner
 
         complexity = self._complexity_stack.pop()
-        for d in self.defs:
-            if d.name == qualified_name:
-                d.complexity = complexity
-                break
+        q_defs = self._defs_by_name.get(qualified_name)
+        if q_defs:
+            q_defs[0].complexity = complexity
 
         if self._nonlocal_names or (
             prev_function_qname and self._free_vars.get(qualified_name)
         ):
-            for d in self.defs:
-                if d.name == qualified_name:
-                    d.is_closure = True
-                    d.closes_over = self._free_vars.get(qualified_name, set())
-                    break
+            if q_defs:
+                q_defs[0].is_closure = True
+                q_defs[0].closes_over = self._free_vars.get(qualified_name, set())
 
         self.current_function_scope.pop()
         self._function_node_stack.pop()
@@ -2426,8 +2467,8 @@ class Visitor(ast.NodeVisitor):
             # assigned runTest is used even outside test discovery.
             self.add_ref(f"{cname}.runTest")
 
-        for d in self.defs:
-            if d.name == cname and d.type == "class":
+        for d in self._defs_by_name.get(cname, ()):
+            if d.type == "class":
                 d.base_classes = base_qnames
                 break
 
@@ -2730,7 +2771,7 @@ class Visitor(ast.NodeVisitor):
         ):
             candidate = self._resolve_callee_fqname(node.value)
             candidate = self._module_callable_bindings.get(candidate, candidate)
-            if any(d.name == candidate for d in self.defs):
+            if candidate in self._defs_by_name:
                 callable_target = candidate
         for target in node.targets:
             self._forget_module_import_target(target)
@@ -3757,6 +3798,12 @@ class Visitor(ast.NodeVisitor):
             self.pattern_tracker.module_call_args.add((callee, index, target))
 
     def _apply_reflection_facts(self) -> None:
+        defs_by_owner: dict[str, list[Definition]] | None = None
+        if self._pending_class_reflections:
+            defs_by_owner = {}
+            for defn in self.defs:
+                defs_by_owner.setdefault(defn.name.rsplit(".", 1)[0], []).append(defn)
+
         for owner, specs, signal in self._pending_class_reflections:
             patterns = self._resolve_name_filter(specs)
             if not patterns:
@@ -3765,9 +3812,7 @@ class Visitor(ast.NodeVisitor):
             regexes = [_compile_name_glob(pattern) for pattern in patterns]
             for pattern in patterns:
                 self.pattern_tracker.add_class_pattern_ref(pattern, 70, owner)
-            for defn in self.defs:
-                if defn.name.rsplit(".", 1)[0] != owner:
-                    continue
+            for defn in defs_by_owner.get(owner, ()):
                 if any(regex.match(defn.simple_name) for regex in regexes):
                     if signal not in defn.dynamic_signals:
                         defn.dynamic_signals.append(signal)
@@ -4588,16 +4633,36 @@ class Visitor(ast.NodeVisitor):
         for stmt in node.body:
             self.visit(stmt)
 
+    def visit(self, node: ast.AST) -> Any:
+        node_cls = type(node)
+        dispatch = self._visit_dispatch
+        handler = dispatch.get(node_cls)
+        if handler is None:
+            if node_cls not in dispatch:
+                handler = getattr(type(self), "visit_" + node_cls.__name__, None)
+                dispatch[node_cls] = handler
+                if handler is not None:
+                    return handler(self, node)
+            return self.generic_visit(node)
+        return handler(self, node)
+
     def generic_visit(self, node: ast.AST) -> None:
-        for field, value in ast.iter_fields(node):
+        visit = self.visit
+        skip_tokens = self._is_base_visitor
+        for field in node._fields:
+            value = getattr(node, field, None)
             if isinstance(value, list):
                 for item in value:
                     if isinstance(item, ast.AST):
+                        if skip_tokens and isinstance(item, _AST_TOKEN_TYPES):
+                            continue
                         item.parent = node
-                        self.visit(item)
+                        visit(item)
             elif isinstance(value, ast.AST):
+                if skip_tokens and isinstance(value, _AST_TOKEN_TYPES):
+                    continue
                 value.parent = node
-                self.visit(value)
+                visit(value)
 
     def finalize(self) -> None:
         for defn in self.defs:
@@ -4610,9 +4675,8 @@ class Visitor(ast.NodeVisitor):
                 defn.called_by = self.reverse_call_graph[defn.name]
 
         for class_qname in self.descriptor_classes:
-            for defn in self.defs:
-                if defn.name == class_qname:
-                    defn.is_descriptor = True
+            for defn in self._defs_by_name.get(class_qname, ()):
+                defn.is_descriptor = True
 
         self._apply_reflection_facts()
         self._apply_string_patterns()

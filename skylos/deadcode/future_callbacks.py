@@ -12,6 +12,7 @@ from pathlib import Path
 
 from skylos.deadcode._registration_common import _FUNCTION_NODES, _import_aliases
 from skylos.deadcode._registration_receivers import _RegistrationReceivers
+from skylos.deadcode.python_ast import parsed_source
 
 _EXECUTORS = {
     "concurrent.futures.Executor",
@@ -218,27 +219,55 @@ class _FutureReceivers(_RegistrationReceivers):
 
 
 def find_future_callback_targets(definitions, parsed_files):
-    receivers = _FutureReceivers(definitions, parsed_files)
-    by_location = {
-        (str(Path(d.filename).resolve()), d.line): d
-        for d in definitions.values()
-        if getattr(d, "type", None) in {"function", "method"}
-    }
+    parsed_list = list(parsed_files)
+    candidate_files = [
+        parsed
+        for parsed in parsed_list
+        if (source := parsed_source(parsed)) is None
+        or ("add_done_callback" in source and "@" in source)
+    ]
+    if not candidate_files:
+        return []
+    receivers = _FutureReceivers(definitions, parsed_list)
+    resolved_cache: dict[str, str] = {}
+    by_location = {}
+    for d in definitions.values():
+        if getattr(d, "type", None) not in {"function", "method"}:
+            continue
+        raw = str(d.filename)
+        resolved = resolved_cache.get(raw)
+        if resolved is None:
+            resolved = str(Path(raw).resolve())
+            resolved_cache[raw] = resolved
+        by_location[(resolved, d.line)] = d
     targets = []
-    for parsed in parsed_files:
-        receivers.prepare(parsed)
+    for parsed in candidate_files:
+        prepared = False
+        parsed_key = None
         for node in ast.walk(parsed.tree):
-            if not isinstance(node, _FUNCTION_NODES):
+            if not isinstance(node, _FUNCTION_NODES) or not node.decorator_list:
                 continue
-            context = receivers.context(node)
             for decorator in node.decorator_list:
-                if (
+                if not (
                     isinstance(decorator, ast.Attribute)
                     and decorator.attr == "add_done_callback"
-                    and not receivers.replaced(decorator.value, decorator.attr, context)
+                ):
+                    continue
+                if not prepared:
+                    receivers.prepare(parsed)
+                    prepared = True
+                context = receivers.context(node)
+                if (
+                    not receivers.replaced(decorator.value, decorator.attr, context)
                     and receivers.receiver_type(decorator.value, context) == "future"
                 ):
-                    target = by_location.get((str(parsed.path.resolve()), node.lineno))
+                    if parsed_key is None:
+                        raw_parsed = str(parsed.path)
+                        parsed_key = resolved_cache.get(raw_parsed)
+                        if parsed_key is None:
+                            parsed_key = str(parsed.path.resolve())
+                            resolved_cache[raw_parsed] = parsed_key
+                    target = by_location.get((parsed_key, node.lineno))
                     if target is not None:
                         targets.append(target)
                     break

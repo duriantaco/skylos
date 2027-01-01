@@ -850,14 +850,15 @@ class _WebScanner:
         self._flask_signature(definition, method)
 
     def _module_imports_flask(self):
-        cached = getattr(self, "_imports_flask", None)
-        if cached is None:
-            cached = any(
-                path == self.evidence.path and name.split(".", 1)[0] == "flask"
+        flask_paths = getattr(self.index, "_flask_importing_paths", None)
+        if flask_paths is None:
+            flask_paths = frozenset(
+                path
                 for path, name in self.index.imports
+                if name.split(".", 1)[0] == "flask"
             )
-            self._imports_flask = cached
-        return cached
+            self.index._flask_importing_paths = flask_paths
+        return self.evidence.path in flask_paths
 
     def _calls(self, expression, bindings, *, routes=False):
         references = {}
@@ -1538,22 +1539,32 @@ def find_web_framework_targets(
     progress_callback=None,
 ) -> list[tuple[Any, str]]:
     from skylos.deadcode.django_framework_liveness import _looks_like_settings
+    from skylos.deadcode.python_ast import parsed_source
 
-    executed = _executed_definitions(index)
+    parsed_list = list(parsed)
     callback_bindings = any(
         name.split(".", 1)[0] in {"django", "flask", "flask_login"} - index.shadowed
         for _, name in index.imports
     )
+    if not callback_bindings:
+        # Settings modules without a django/flask import must define
+        # ``INSTALLED_APPS`` (see ``_looks_like_settings``).
+        may_have_settings = False
+        for module in parsed_list:
+            source = parsed_source(module)
+            if source is None or "INSTALLED_APPS" in source:
+                may_have_settings = True
+                break
+        if not may_have_settings:
+            return []
+    executed = _executed_definitions(index)
     modules = [
         _WebScanner(index, module, executed, callback_bindings).collect()
-        for module in parsed
+        for module in parsed_list
     ]
     start_phase(progress_callback, "linking web framework registrations")
     scanners = {module.module: module for module in modules}
-    has_framework_import = any(
-        name.split(".", 1)[0] in {"django", "flask", "flask_login"} - index.shadowed
-        for _, name in index.imports
-    )
+    has_framework_import = callback_bindings
     has_settings = any(_looks_like_settings(scanner) for scanner in scanners.values())
     # Settings modules often configure Django without importing it
     # (``INSTALLED_APPS`` + ``SECRET_KEY`` / ``ROOT_URLCONF``).

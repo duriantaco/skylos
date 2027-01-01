@@ -1018,14 +1018,29 @@ class RustProject:
     def _lookup(self, module, name, used, depth, *, scope):
         if module is None:
             return []
+        if depth > _MAX_DEPTH:
+            return []
+        memo = getattr(self, "_lookup_memo", None)
+        if memo is None:
+            memo = {}
+            self._lookup_memo = memo
+        can_cache = not self._resolving
+        cache_key = (id(module), name, scope)
+        if can_cache and cache_key in memo:
+            cached_found, cached_used = memo[cache_key]
+            if used is not None and cached_used:
+                used.update(cached_used)
+            return list(cached_found)
+
+        local_used = set() if (can_cache or used is not None) else None
         found = []
         for item in module.items.get(name, ()):
             if item.kind == "use":
                 if item in self._resolving:
                     continue
-                if used is not None:
-                    used.add(item)
-                found.extend(self.resolve_use(item, used, depth + 1))
+                if local_used is not None:
+                    local_used.add(item)
+                found.extend(self.resolve_use(item, local_used, depth + 1))
             elif item.kind == "extern":
                 root = self._lib_roots.get(item.path[0])
                 found.append(("module", root) if root is not None else EXTERNAL)
@@ -1034,6 +1049,10 @@ class RustProject:
             else:
                 found.append(("item", item))
         if found:
+            if used is not None and local_used:
+                used.update(local_used)
+            if can_cache:
+                memo[cache_key] = (tuple(found), tuple(local_used or ()))
             return found
         for glob in module.globs:
             if glob in self._resolving:
@@ -1045,23 +1064,30 @@ class RustProject:
                 self._resolving.discard(glob)
             for base in bases:
                 if base[0] == "module":
-                    inner = self._lookup(base[1], name, used, depth + 1, scope=False)
+                    inner = self._lookup(base[1], name, local_used, depth + 1, scope=False)
                 elif base[0] == "item" and name in base[1].variants:
                     inner = [("member", base[1], name)]
                 else:
                     inner = []
                 if inner:
-                    if used is not None:
-                        used.add(glob)
+                    if local_used is not None:
+                        local_used.add(glob)
                     found.extend(inner)
         if found or not scope:
+            if used is not None and local_used:
+                used.update(local_used)
+            if can_cache:
+                memo[cache_key] = (tuple(found), tuple(local_used or ()))
             return found
         # A workspace library named as an external crate (`use grep_printer::X`,
         # or a binary naming its own package's library).
         root = self._lib_roots.get(name)
-        if root is not None:
-            return [("module", root)]
-        return []
+        result = [("module", root)] if root is not None else []
+        if used is not None and local_used:
+            used.update(local_used)
+        if can_cache:
+            memo[cache_key] = (tuple(result), tuple(local_used or ()))
+        return result
 
     def resolve_use(self, item, used=None, depth=0):
         cached = self._use_cache.get(item)

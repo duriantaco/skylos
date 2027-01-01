@@ -421,6 +421,97 @@ def _should_skip_dir(path: Path, root: Path) -> bool:
     return False
 
 
+_MAX_WORKSPACE_WALK_DIRS = 50_000
+
+
+def _match_workspace_dir_parts(rel_parts: tuple[str, ...], pat_parts: tuple[str, ...]) -> bool:
+    if not pat_parts:
+        return not rel_parts
+    head = pat_parts[0]
+    if head == "**":
+        if _match_workspace_dir_parts(rel_parts, pat_parts[1:]):
+            return True
+        if rel_parts:
+            return _match_workspace_dir_parts(rel_parts[1:], pat_parts)
+        return False
+    if not rel_parts:
+        return False
+    if not fnmatch.fnmatchcase(rel_parts[0], head):
+        return False
+    return _match_workspace_dir_parts(rel_parts[1:], pat_parts[1:])
+
+
+def _iter_pruned_workspace_dirs(root: Path, pattern: str):
+    normalized = pattern.replace("\\", "/").strip("/")
+    if not normalized:
+        return
+    pat_parts = tuple(p for p in normalized.split("/") if p and p != ".")
+    has_recursive = "**" in pat_parts
+    if not has_recursive:
+        # Non-recursive patterns have fixed depth; walk only matching levels without descending into skipped dirs.
+        current_dirs = [(root, ())]
+        for part in pat_parts:
+            next_dirs = []
+            for parent, rel_parts in current_dirs:
+                if not glob.has_magic(part):
+                    child = parent / part
+                    if not child.is_symlink() and child.is_dir() and not _should_skip_dir(child, root):
+                        next_dirs.append((child, (*rel_parts, part)))
+                    continue
+                try:
+                    entries = list(parent.iterdir())
+                except OSError:
+                    continue
+                for child in entries:
+                    if child.is_symlink() or not child.is_dir():
+                        continue
+                    if not fnmatch.fnmatchcase(child.name, part):
+                        continue
+                    if _should_skip_dir(child, root):
+                        continue
+                    next_dirs.append((child, (*rel_parts, child.name)))
+            current_dirs = next_dirs
+            if not current_dirs:
+                break
+        for candidate, _ in current_dirs:
+            yield candidate
+        return
+
+    # Recursive pattern with `**`: start from the static prefix and prune skipped dirs during os.walk.
+    prefix_parts = []
+    for part in pat_parts:
+        if part == "**" or glob.has_magic(part):
+            break
+        prefix_parts.append(part)
+    start_dir = root.joinpath(*prefix_parts) if prefix_parts else root
+    if not start_dir.is_dir() or start_dir.is_symlink():
+        return
+    if start_dir != root and _should_skip_dir(start_dir, root):
+        return
+    rem_pattern = pat_parts[len(prefix_parts):]
+    visited = 0
+    for dirpath, dirnames, _filenames in os.walk(start_dir):
+        visited += 1
+        if visited > _MAX_WORKSPACE_WALK_DIRS:
+            break
+        base = Path(dirpath)
+        kept = []
+        for dirname in dirnames:
+            if dirname.startswith(".") or dirname in {"node_modules", "build", "dist", "target", ".git"}:
+                continue
+            child = base / dirname
+            if child.is_symlink():
+                continue
+            kept.append(dirname)
+        dirnames[:] = kept
+        try:
+            rel_parts = base.relative_to(start_dir).parts
+        except ValueError:
+            continue
+        if _match_workspace_dir_parts(rel_parts, rem_pattern):
+            yield base
+
+
 def _expand_workspace_patterns(
     root: Path, patterns: list[str], source_label: str
 ) -> dict[Path, set[str]]:
@@ -432,9 +523,8 @@ def _expand_workspace_patterns(
         if pattern.endswith("/"):
             pattern = pattern + "*"
 
-        full_pattern = str(root / pattern)
-        for matched in glob.glob(full_pattern, recursive=True):
-            candidate = Path(matched).resolve()
+        for matched in _iter_pruned_workspace_dirs(root, pattern):
+            candidate = matched.resolve()
             if not candidate.is_dir():
                 continue
             if _should_skip_dir(candidate, root):

@@ -171,10 +171,11 @@ def find_declared_public_api_targets(
 
     found: dict[int, tuple[Any, str]] = {}
     public_files: dict[str, bool] = {}
-    owners_by_path = {_path_key(module.path): module for module in modules.values()}
+    path_key_cache: dict[str, str] = {}
+    owners_by_path = {_path_key(module.path, path_key_cache): module for module in modules.values()}
 
     def keep(definition: Any, reason: str, *, public_file: bool = True) -> None:
-        if not _definition_allowed(definition, owners_by_path):
+        if not _definition_allowed(definition, owners_by_path, path_key_cache):
             return
         if public_file:
             path = str(definition.filename)
@@ -221,8 +222,16 @@ def _is_public_name(name: str) -> bool:
     return bool(name) and not name.startswith("_")
 
 
-def _path_key(path: Any) -> str:
-    return os.path.normcase(os.path.realpath(str(path)))
+def _path_key(path: Any, cache: dict[str, str] | None = None) -> str:
+    text = str(path)
+    if cache is not None:
+        cached = cache.get(text)
+        if cached is not None:
+            return cached
+    key = os.path.normcase(os.path.realpath(text))
+    if cache is not None:
+        cache[text] = key
+    return key
 
 
 def _modules(
@@ -231,19 +240,20 @@ def _modules(
     root: Path,
     module_names: dict[Any, str] | None,
 ) -> dict[str, _Module]:
+    path_key_cache: dict[str, str] = {}
     names_by_path = {}
     for path, name in (module_names or {}).items():
-        names_by_path[_path_key(path)] = name
+        names_by_path[_path_key(path, path_key_cache)] = name
     members_by_path: dict[str, list[Any]] = defaultdict(list)
     for definition in definitions.values():
         if definition.type in OBJECT_TYPES and _is_python(definition):
-            members_by_path[_path_key(definition.filename)].append(definition)
+            members_by_path[_path_key(definition.filename, path_key_cache)].append(definition)
 
     modules: dict[str, _Module] = {}
     for parsed in parsed_files:
         if parsed.path.suffix != ".py":
             continue
-        key = _path_key(parsed.path)
+        key = _path_key(parsed.path, path_key_cache)
         name = names_by_path.get(key) or _fallback_module_name(parsed.path, root)
         if not name:
             continue
@@ -469,9 +479,13 @@ def _api_name_allowed(module: _Module, name: str) -> bool:
     return True
 
 
-def _definition_allowed(definition: Any, owners_by_path: dict[str, _Module]) -> bool:
+def _definition_allowed(
+    definition: Any,
+    owners_by_path: dict[str, _Module],
+    path_key_cache: dict[str, str] | None = None,
+) -> bool:
     name = str(getattr(definition, "name", ""))
-    owner = owners_by_path.get(_path_key(definition.filename))
+    owner = owners_by_path.get(_path_key(definition.filename, path_key_cache))
     if owner is None or not name.startswith(owner.name + "."):
         return False
     return _api_name_allowed(owner, name[len(owner.name) + 1 :])

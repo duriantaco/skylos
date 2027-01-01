@@ -2547,20 +2547,23 @@ def _names_a_setting(target, var_name: str, value: str) -> bool:
 
 def _resolved_builtin_getattr_calls(tree):
     nodes = tuple(ast.walk(tree))
+    if any(isinstance(node, ast.Global) and "getattr" in node.names for node in nodes):
+        return set()
+    getattr_calls = [
+        node
+        for node in nodes
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "getattr"
+    ]
+    if not getattr_calls:
+        return set()
     parents = {
         child: parent for parent in nodes for child in ast.iter_child_nodes(parent)
     }
-    if any(isinstance(node, ast.Global) and "getattr" in node.names for node in nodes):
-        return set()
     scopes = {}
     resolved = set()
-    for call in nodes:
-        if (
-            not isinstance(call, ast.Call)
-            or not isinstance(call.func, ast.Name)
-            or call.func.id != "getattr"
-        ):
-            continue
+    for call in getattr_calls:
         current, in_function = call, False
         while current in parents:
             current = parents[current]

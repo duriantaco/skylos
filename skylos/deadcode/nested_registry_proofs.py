@@ -164,21 +164,27 @@ class _RegistryProof:
         self.depth = 0
         self.functions = []
         self.invoked = set()
-        self.definitions = {
-            (str(Path(item.filename).resolve()), item.line): item
-            for item in definitions.values()
-            if item.type in {"function", "method", "class"}
-        }
+        resolved_paths: dict[str, str] = {}
+
+        def _resolved_str(raw) -> str:
+            text = str(raw)
+            cached = resolved_paths.get(text)
+            if cached is None:
+                cached = str(Path(text).resolve())
+                resolved_paths[text] = cached
+            return cached
+
+        self.definitions = {}
         module_names = {}
         for item in definitions.values():
+            kind = item.type
+            if kind not in {"function", "method", "class"}:
+                continue
+            file_str = _resolved_str(item.filename)
+            self.definitions[(file_str, item.line)] = item
             node = getattr(item, "node", None)
-            if (
-                item.type in {"function", "class"}
-                and getattr(node, "col_offset", -1) == 0
-            ):
-                module_names[str(Path(item.filename).resolve())] = item.name.rpartition(
-                    "."
-                )[0]
+            if kind in {"function", "class"} and getattr(node, "col_offset", -1) == 0:
+                module_names[file_str] = item.name.rpartition(".")[0]
         self.modules = {}
         for item in parsed:
             path = Path(item.path).resolve()

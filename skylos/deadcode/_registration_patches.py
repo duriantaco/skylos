@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 import ast
-from pathlib import Path
 from typing import Any, Sequence
 from skylos.deadcode.python_ast import ParsedPythonFile
 from skylos.deadcode._reachability_bindings import bound_names
@@ -11,6 +10,7 @@ from skylos.deadcode._registration_common import (
     _resolved,
     _attribute_root,
     _executed_nodes,
+    _iter_all_statements,
 )
 from skylos.deadcode._registration_receivers import _RegistrationReceivers
 
@@ -37,36 +37,50 @@ def find_patched_instance_methods(
     project_roots: set[str] = set()
     classes_by_file_name: dict[tuple[str, str], Any] = {}
     methods_by_owner: dict[str, list[Any]] = {}
-    resolved_files: dict[Path, str] = {}
+    resolved_files: dict[str, str] = {}
     for defn in definitions.values():
         kind = getattr(defn, "type", None)
         name = str(getattr(defn, "name", ""))
         if kind in {"class", "function", "variable", "method"} and name:
             project_roots.add(name.split(".", 1)[0])
         if kind == "class":
-            file_key = _resolved(Path(getattr(defn, "filename", "")), resolved_files)
+            file_key = _resolved(getattr(defn, "filename", ""), resolved_files)
             classes_by_file_name[(file_key, getattr(defn, "simple_name", ""))] = defn
         elif kind == "method" and "." in name:
             methods_by_owner.setdefault(name.rsplit(".", 1)[0], []).append(defn)
     if not classes_by_file_name:
         return []
 
-    receivers = _RegistrationReceivers(definitions, parsed_files)
+    class_files = {file_key for file_key, _name in classes_by_file_name}
+    receivers = None
     reachable = None
     executed = {}
     targets: list[Any] = []
     seen: set[int] = set()
     for parsed in parsed_files:
+        file_key = _resolved(parsed.path, resolved_files)
+        if file_key not in class_files:
+            continue
         external = _external_module_aliases(parsed.tree, project_roots)
         if not external:
             continue
-        file_key = _resolved(parsed.path, resolved_files)
-        receivers.prepare(parsed)
-        for stmt in ast.walk(parsed.tree):
+        prepared = False
+        for stmt in _iter_all_statements(parsed.tree):
             if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
                 continue
             if _attribute_root(stmt.targets[0]) not in external:
                 continue
+            value = stmt.value
+            if not (isinstance(value, ast.Call) and isinstance(value.func, ast.Name)):
+                continue
+            class_def = classes_by_file_name.get((file_key, value.func.id))
+            if class_def is None:
+                continue
+            if receivers is None:
+                receivers = _RegistrationReceivers(definitions, parsed_files)
+            if not prepared:
+                receivers.prepare(parsed)
+                prepared = True
             context = receivers.context(stmt)
             enclosing = context
             owner = None
@@ -90,12 +104,6 @@ def find_patched_instance_methods(
             if execution_owner not in executed:
                 executed[execution_owner] = set(_executed_nodes(execution_owner.body))
             if stmt not in executed[execution_owner]:
-                continue
-            value = stmt.value
-            if not (isinstance(value, ast.Call) and isinstance(value.func, ast.Name)):
-                continue
-            class_def = classes_by_file_name.get((file_key, value.func.id))
-            if class_def is None:
                 continue
             actual = receivers.resolve(value, context)
             if actual is None or actual[0].lineno != class_def.line:

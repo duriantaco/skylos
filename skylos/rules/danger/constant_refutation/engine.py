@@ -48,6 +48,7 @@ from __future__ import annotations
 import ast
 import base64
 import html as _html
+import os
 import posixpath
 import re
 import shlex
@@ -55,13 +56,23 @@ import string
 import warnings
 from pathlib import Path
 
+from skylos.constants import DEFAULT_EXCLUDE_FOLDERS
+
 MAX_SET = 32
 MAX_LEN = 10000
 MAX_DEPTH = 3
 MAX_INT_BITS = 4096
 MAX_CHAINS = 4                 # Skylos 5.7.0 path_provenance._MAX_CHAINS (path_provenance.py:111)
 REPO_TOKEN = "/__sccp_repo__"  # stands for the checkout root inside folded path strings
-BIG_TEXT = 4_000_000           # non-Python files above this size are searched by bytes, not tokenised
+BIG_TEXT = 4_000_000           # non-Python files above this size fail closed instead of repeated reads
+_MAX_PROJECT_PY_FILES = 4096
+_MAX_PROJECT_FILE_BYTES = 2_000_000
+_MAX_PROJECT_TOTAL_PY_BYTES = 64_000_000
+_MAX_NON_PY_FILES = 10_000
+_MAX_NON_PY_TOTAL_BYTES = 32_000_000
+_SKIP_WALK_DIRS = frozenset(
+    d for d in DEFAULT_EXCLUDE_FOLDERS if "*" not in d
+) | {"target", "site-packages", ".nox", ".ruff_cache"}
 
 
 class Config:
@@ -1062,18 +1073,44 @@ class Project:
         self._text_cache = {}
         self._ext_cache = {}
         self._bind_cache = {}
+        self._shadowed_cache = {}
+        self._native_ext_stems = None
+        self.over_budget = False
         self.engine = None
 
     # ---- files ----
     def py_files(self):
         if self._files is None:
             out = []
-            for p in sorted(self.root.rglob("*.py")):
-                rel = p.relative_to(self.root)
-                if any(part.startswith(".") for part in rel.parts[:-1]):
-                    continue
-                if p.is_file():
-                    out.append(rel.as_posix())
+            total_bytes = 0
+            root_str = str(self.root)
+            for dirpath, dirnames, filenames in os.walk(root_str):
+                dirnames[:] = sorted(
+                    d for d in dirnames
+                    if not d.startswith(".")
+                    and d not in _SKIP_WALK_DIRS
+                    and not os.path.islink(os.path.join(dirpath, d))
+                )
+                for filename in sorted(filenames):
+                    if not filename.endswith(".py"):
+                        continue
+                    full_path = os.path.join(dirpath, filename)
+                    try:
+                        st = os.lstat(full_path)
+                    except OSError:
+                        continue
+                    if os.path.islink(full_path):
+                        continue
+                    if st.st_size > _MAX_PROJECT_FILE_BYTES:
+                        self.over_budget = True
+                        continue
+                    total_bytes += st.st_size
+                    if len(out) >= _MAX_PROJECT_PY_FILES or total_bytes > _MAX_PROJECT_TOTAL_PY_BYTES:
+                        self.over_budget = True
+                        self._files = out
+                        return self._files
+                    rel = Path(full_path).relative_to(self.root).as_posix()
+                    out.append(rel)
             self._files = out
         return self._files
 
@@ -1090,10 +1127,12 @@ class Project:
         if rel not in self._ast:
             tree = None
             try:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore")
-                    tree = ast.parse((self.root / rel).read_text(encoding="utf-8", errors="replace"))
-                _parents(tree)
+                source = self.text(rel)
+                if source is not None:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        tree = ast.parse(source)
+                    _parents(tree)
             except (SyntaxError, ValueError, OSError, RecursionError, MemoryError):
                 tree = None
             self._ast[rel] = tree
@@ -1101,8 +1140,12 @@ class Project:
 
     def text(self, rel):
         if rel not in self._text_cache:
+            target = self.root / rel
             try:
-                self._text_cache[rel] = (self.root / rel).read_text(encoding="utf-8", errors="replace")
+                if target.is_symlink() or target.stat().st_size > _MAX_PROJECT_FILE_BYTES:
+                    self._text_cache[rel] = ""
+                else:
+                    self._text_cache[rel] = target.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 self._text_cache[rel] = ""
         return self._text_cache[rel]
@@ -1148,9 +1191,31 @@ class Project:
         base = pkg[:len(pkg) - (level - 1)] if level > 1 else pkg
         return ".".join(base + ([module] if module else []))
 
+    def _discover_native_ext_stems(self):
+        if self._native_ext_stems is None:
+            stems = set()
+            for dirpath, dirnames, filenames in os.walk(str(self.root)):
+                dirnames[:] = [
+                    d for d in dirnames
+                    if not d.startswith(".")
+                    and d not in _SKIP_WALK_DIRS
+                    and not os.path.islink(os.path.join(dirpath, d))
+                ]
+                for filename in filenames:
+                    if filename.endswith((".so", ".pyd")):
+                        stems.add(filename.split(".", 1)[0])
+            self._native_ext_stems = stems
+        return self._native_ext_stems
+
     def shadowed(self, dotted):
         """Conservative loadable-shadow test: any file in the checkout that could be imported as `dotted`
         or as one of its parent packages, from any directory (sys.path may point anywhere in the checkout)."""
+        cached = self._shadowed_cache.get(dotted)
+        if cached is not None:
+            return cached
+        if self.over_budget:
+            self._shadowed_cache[dotted] = True
+            return True
         parts = dotted.split(".")
         cands = {"/".join(parts[:i]) for i in range(1, len(parts) + 1)}
         for rel in self.py_files():
@@ -1161,12 +1226,11 @@ class Project:
                 stem = stem[: -len("/__init__")]
             for c in cands:
                 if stem == c or stem.endswith("/" + c):
+                    self._shadowed_cache[dotted] = True
                     return True
-        for pattern in ("*.so", "*.pyd"):
-            for p in sorted(self.root.rglob(pattern)):
-                if p.name.split(".")[0] == parts[0]:
-                    return True
-        return False
+        result = parts[0] in self._discover_native_ext_stems()
+        self._shadowed_cache[dotted] = result
+        return result
 
     # ---- index ----
     def index(self):
@@ -1495,40 +1559,61 @@ class Project:
 
     def word_in_non_python(self, word):
         if self._text_words is None:
-            words = []
-            for p in sorted(self.root.rglob("*")):
-                try:
-                    rel = p.relative_to(self.root)
-                except ValueError:
-                    continue
-                if any(part.startswith(".") for part in rel.parts[:-1]) or p.suffix == ".py" or not p.is_file():
-                    continue
-                try:
-                    size = p.stat().st_size
-                except OSError:
-                    continue
-                if size > BIG_TEXT:
-                    words.append((p, None))
-                    continue
-                try:
-                    data = p.read_bytes()
-                except OSError:
-                    continue
-                if b"\x00" in data[:8192]:
-                    continue
-                words.append((p, set(_WORD.findall(data.decode("utf-8", errors="replace")))))
-            self._text_words = words
-        pat = re.compile(rb"(?<![A-Za-z0-9_])" + re.escape(word.encode()) + rb"(?![A-Za-z0-9_])")
-        for p, ws in self._text_words:
-            if ws is None:
-                try:
-                    if pat.search(p.read_bytes()):
-                        return True
-                except OSError:
-                    return True
-            elif word in ws:
-                return True
-        return False
+            words = set()
+            truncated = False
+            scanned_files = 0
+            total_bytes = 0
+            for dirpath, dirnames, filenames in os.walk(str(self.root)):
+                dirnames[:] = sorted(
+                    d for d in dirnames
+                    if not d.startswith(".")
+                    and d not in _SKIP_WALK_DIRS
+                    and not os.path.islink(os.path.join(dirpath, d))
+                )
+                for filename in sorted(filenames):
+                    if filename.endswith(".py"):
+                        continue
+                    full_path = os.path.join(dirpath, filename)
+                    if os.path.islink(full_path):
+                        continue
+                    scanned_files += 1
+                    if scanned_files > _MAX_NON_PY_FILES:
+                        truncated = True
+                        break
+                    try:
+                        size = os.stat(full_path).st_size
+                    except OSError:
+                        continue
+                    if size > BIG_TEXT:
+                        try:
+                            with open(full_path, "rb") as handle:
+                                head = handle.read(8192)
+                        except OSError:
+                            truncated = True
+                            break
+                        if b"\x00" not in head:
+                            truncated = True
+                            break
+                        continue
+                    if total_bytes + size > _MAX_NON_PY_TOTAL_BYTES:
+                        truncated = True
+                        break
+                    try:
+                        with open(full_path, "rb") as handle:
+                            data = handle.read(BIG_TEXT + 1)
+                    except OSError:
+                        continue
+                    if b"\x00" in data[:8192]:
+                        continue
+                    total_bytes += len(data)
+                    words.update(_WORD.findall(data.decode("utf-8", errors="replace")))
+                if truncated:
+                    break
+            self._text_words = (words, truncated)
+        words, truncated = self._text_words
+        if truncated:
+            return True
+        return word in words
 
 
 class _Indexer:
@@ -2063,20 +2148,28 @@ class Interp:
         return v
 
     # ---------------- statements -----------------
+    def _record_collector_env(self, env):
+        if not self.collectors or env is None:
+            return
+        slot = self.collectors[-1]
+        slot[0] = dict(env) if slot[0] is None else join_env([slot[0], env])
+
+    def _merge_popped_collector(self, coll):
+        if self.collectors and coll[0] is not None:
+            self._record_collector_env(coll[0])
+
     def exec_block(self, stmts, env):
         for s in stmts:
             if env is None:
                 self.mark_skipped(s)
                 continue
-            for c in self.collectors:
-                c.append(dict(env))
+            self._record_collector_env(env)
             try:
                 env = self.exec_stmt(s, env)
             except PathRaise:
                 env = None
             if env is not None:
-                for c in self.collectors:
-                    c.append(dict(env))
+                self._record_collector_env(env)
         return env
 
     def mark_skipped(self, node):
@@ -2142,13 +2235,12 @@ class Interp:
                 if item.optional_vars is not None:
                     bound = cv if (cv.k == "fh" and isinstance(s, ast.With)) else TOP
                     self.assign(item.optional_vars, bound, env, None)
-            coll = []
+            coll = [None]
             self.collectors.append(coll)
             out = self.exec_block(s.body, env)
             self.collectors.pop()
-            for c in self.collectors:
-                c.extend(coll)
-            return join_env([out] + coll)
+            self._merge_popped_collector(coll)
+            return join_env([out, coll[0]])
         if isinstance(s, ast.Import):
             for a in s.names:
                 if a.asname:
@@ -2249,13 +2341,12 @@ class Interp:
         return None
 
     def exec_try(self, s, env):
-        coll = []
+        coll = [None]
         self.collectors.append(coll)
         body_out = self.exec_block(s.body, env)
         self.collectors.pop()
-        for c in self.collectors:
-            c.extend(coll)
-        entry = join_env([env] + coll)
+        self._merge_popped_collector(coll)
+        entry = join_env([env, coll[0]])
         outs = []
         if s.orelse:
             outs.append(self.exec_block(s.orelse, body_out) if body_out is not None else None)
@@ -3090,9 +3181,9 @@ _STEP_ANY = re.compile(r"^(?P<file>.+?\.py):(?P<line>\d+) ")
 
 
 class Engine:
-    def __init__(self, repo, cfg, log):
+    def __init__(self, repo, cfg, log, project=None):
         self.cfg = cfg
-        self.p = Project(repo, cfg)
+        self.p = project if project is not None else Project(repo, cfg)
         self.p.engine = self
         self.log = log
         self._eval_cache = {}
@@ -4005,7 +4096,7 @@ class Engine:
         return kept
 
 
-def refute(findings, repo, cfg=None):
+def refute(findings, repo, cfg=None, project=None):
     """Run the engine over ``findings`` (Skylos danger dicts) for the checkout ``repo``.
 
     Returns ``(kept, log)``: ``kept`` is the list of findings that were not refuted (same dict objects, same
@@ -4014,6 +4105,8 @@ def refute(findings, repo, cfg=None):
     failed closed on (those are kept).
     """
     log = []
-    eng = Engine(Path(repo), cfg if cfg is not None else Config(), log)
+    eng = Engine(Path(repo), cfg if cfg is not None else Config(), log, project=project)
+    if eng.p.over_budget:
+        return list(findings), log
     kept = eng.run({"danger": list(findings)})
     return kept, log

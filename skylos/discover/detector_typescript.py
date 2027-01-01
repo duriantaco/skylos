@@ -78,7 +78,7 @@ FLOATING_MODEL_ALIASES = {
 
 PINNED_MODEL_RE = re.compile(r"-\d{4}-?\d{2}-?\d{2}")
 IMPORT_RE = re.compile(
-    r"import\s+(?P<clause>.+?)\s+from\s+['\"](?P<source>[^'\"]+)['\"]",
+    r"\bimport\s+(?P<clause>[^\s;][^;]{0,2000}?)\s+from\s+['\"](?P<source>[^'\"]+)['\"]",
     re.DOTALL,
 )
 REQUIRE_DESTRUCT_RE = re.compile(
@@ -189,16 +189,30 @@ class TSClient:
     model_value: str = ""
 
 
+_MAX_TS_DISCOVER_BYTES = 2_000_000
+
+
 def collect_typescript_files(root: Path, exclude_folders: set[str]) -> list[Path]:
+    import os
+
     files = []
-    for path in root.rglob("*"):
-        if not path.is_file():
-            continue
-        if path.suffix.lower() not in TS_AI_EXTENSIONS:
-            continue
-        if _should_skip_typescript_file(root, path, exclude_folders):
-            continue
-        files.append(path)
+    skip_names = {
+        folder.replace("\\", "/").rstrip("/")
+        for folder in (exclude_folders or ())
+        if "/" not in folder and "*" not in folder
+    }
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [
+            d for d in dirnames if d not in skip_names and not os.path.islink(os.path.join(dirpath, d))
+        ]
+        base = Path(dirpath)
+        for filename in filenames:
+            path = base / filename
+            if path.suffix.lower() not in TS_AI_EXTENSIONS:
+                continue
+            if path.is_symlink() or _should_skip_typescript_file(root, path, exclude_folders):
+                continue
+            files.append(path)
     return sorted(files)
 
 
@@ -206,6 +220,8 @@ def scan_typescript_file(
     root: Path, ts_file: Path
 ) -> tuple[str, list[LLMIntegration]] | None:
     try:
+        if ts_file.is_symlink() or ts_file.stat().st_size > _MAX_TS_DISCOVER_BYTES:
+            return None
         source_bytes = ecmascript_parser_bytes(ts_file.read_bytes())
     except (OSError, UnicodeError):
         return None

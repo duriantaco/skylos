@@ -111,9 +111,23 @@ def _event_discovery_enabled(root: str) -> bool:
     """
     providers = Path(root, "app", "Providers")
     if providers.is_dir():
-        for provider in sorted(providers.rglob("*.php")):
-            if _SHOULD_DISCOVER_EVENTS_TRUE_RE.search(_read_source(str(provider))):
-                return True
+        checked = 0
+        for dirpath, dirnames, filenames in os.walk(providers, followlinks=False):
+            dirnames[:] = sorted(
+                d for d in dirnames if d not in {".git", "vendor", "node_modules"}
+            )
+            for fname in sorted(filenames):
+                if not fname.endswith(".php"):
+                    continue
+                checked += 1
+                if checked > 256:
+                    break
+                if _SHOULD_DISCOVER_EVENTS_TRUE_RE.search(
+                    _read_source(os.path.join(dirpath, fname))
+                ):
+                    return True
+            if checked > 256:
+                break
     bootstrap = _read_source(os.path.join(root, "bootstrap", "app.php"))
     return bool(
         _APPLICATION_BUILDER_RE.search(bootstrap)

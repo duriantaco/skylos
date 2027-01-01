@@ -1,4 +1,5 @@
 import logging
+import os
 import re
 import subprocess
 from collections.abc import Iterable
@@ -13,6 +14,20 @@ from skylos.core.git_safety import (
 )
 
 logger = logging.getLogger(__name__)
+
+_DEFAULT_PROVENANCE_MAX_COMMITS = 500
+_DEFAULT_PROVENANCE_MAX_DIFF_COMMITS = 200
+
+
+def _provenance_env_limit(env_var: str, default: int) -> int:
+    raw = os.environ.get(env_var, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return max(1, value)
 
 # --- Commit attribution -----------------------------------------------------
 #
@@ -721,11 +736,19 @@ def _analyze_commit_provenance(git_root, base_ref=None):
     automation_commits = {}
     automation_seen = set()
 
+    max_commits = _provenance_env_limit(
+        "SKYLOS_PROVENANCE_MAX_COMMITS", _DEFAULT_PROVENANCE_MAX_COMMITS
+    )
+    max_diff_commits = _provenance_env_limit(
+        "SKYLOS_PROVENANCE_MAX_DIFF_COMMITS", _DEFAULT_PROVENANCE_MAX_DIFF_COMMITS
+    )
+
     try:
         log_output = subprocess.check_output(
             read_only_git_command(
                 [
                     "log",
+                    f"--max-count={max_commits}",
                     f"--format={GIT_LOG_FORMAT}",
                     range_spec,
                 ]
@@ -785,10 +808,19 @@ def _analyze_commit_provenance(git_root, base_ref=None):
 
     file_provenance = {}
     all_changed_files = set()
+    inspected_diff_commits = 0
 
     for commit_sha in ai_commits:
-        file_ranges = _commit_file_ranges(git_root, commit_sha)
-        if file_ranges is None:
+        if inspected_diff_commits >= max_diff_commits:
+            status["truncated_commits"] = status.get("truncated_commits", 0) + 1
+            status["reason"] = (
+                status["reason"]
+                or f"commit inspection capped at {max_diff_commits} commits"
+            )
+            continue
+        inspected_diff_commits += 1
+        changed_files = _commit_changed_files(git_root, commit_sha)
+        if changed_files is None:
             status["reason"] = (
                 status["reason"]
                 or f"could not read the changes of commit {commit_sha[:7]}"
@@ -797,7 +829,7 @@ def _analyze_commit_provenance(git_root, base_ref=None):
             continue
         indicator = indicators_by_commit.get(commit_sha, {})
 
-        for fpath, ranges in file_ranges.items():
+        for fpath in changed_files:
             all_changed_files.add(fpath)
             if fpath not in file_provenance:
                 file_provenance[fpath] = FileProvenance(
@@ -823,10 +855,18 @@ def _analyze_commit_provenance(git_root, base_ref=None):
 
     automation_by_file = {}
     for commit_sha, indicator in automation_commits.items():
-        file_ranges = _commit_file_ranges(git_root, commit_sha)
-        if not file_ranges:
+        if inspected_diff_commits >= max_diff_commits:
+            status["truncated_commits"] = status.get("truncated_commits", 0) + 1
+            status["reason"] = (
+                status["reason"]
+                or f"commit inspection capped at {max_diff_commits} commits"
+            )
             continue
-        for fpath in file_ranges:
+        inspected_diff_commits += 1
+        changed_files = _commit_changed_files(git_root, commit_sha)
+        if not changed_files:
+            continue
+        for fpath in changed_files:
             all_changed_files.add(fpath)
             automation_by_file.setdefault(fpath, []).append(indicator)
 
@@ -909,6 +949,33 @@ def _analyze_commit_provenance(git_root, base_ref=None):
         confidence=confidence,
         status=status,
     )
+
+
+def _commit_changed_files(git_root, commit_sha):
+    try:
+        diff_output = subprocess.check_output(
+            read_only_git_command(
+                [
+                    "diff-tree",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-commit-id",
+                    "--name-only",
+                    "-r",
+                    commit_sha,
+                ]
+            ),
+            cwd=git_root,
+            env=read_only_git_environment(),
+            stderr=subprocess.DEVNULL,
+            timeout=SUBPROCESS_TIMEOUT,
+        ).decode("utf-8", errors="ignore")
+    except (subprocess.SubprocessError, OSError):
+        logger.debug("Failed to get diff-tree for %s", commit_sha[:7], exc_info=True)
+        return None
+    if "diff --git " in diff_output or "\n+++ b/" in diff_output:
+        return list(_parse_diff_hunks(diff_output).keys())
+    return [line.strip() for line in diff_output.splitlines() if line.strip()]
 
 
 def _commit_file_ranges(git_root, commit_sha):

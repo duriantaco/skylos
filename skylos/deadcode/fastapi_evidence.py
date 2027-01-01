@@ -7,12 +7,29 @@ from collections import Counter
 from fnmatch import fnmatch
 from pathlib import Path
 
+from skylos.analysis.ast_cache import MODE_STRICT, load_python_source
 from skylos.deadcode.python_ast import parse_python_files
 from skylos.visitors.framework_aware import FRAMEWORK_DECORATORS
 
+_FASTAPI_SOURCE_TOKENS = (
+    "fastapi",
+    "starlette",
+    "FastAPI",
+    "APIRouter",
+    "Depends",
+    "Security",
+)
 
-def definition_site(definition):
-    return str(Path(definition.filename).resolve()), definition.line
+
+def definition_site(definition, _resolved_cache=None):
+    filename = str(definition.filename)
+    if _resolved_cache is not None:
+        resolved = _resolved_cache.get(filename)
+        if resolved is None:
+            resolved = str(Path(filename).resolve())
+            _resolved_cache[filename] = resolved
+        return resolved, definition.line
+    return str(Path(filename).resolve()), definition.line
 
 
 def _other_decorators(definition, report):
@@ -80,29 +97,52 @@ def reconcile_fastapi_evidence(
     definitions, file_contexts, refs, files, root, *, closed_world=False
 ):
     """Keep declaration hints separate from actual execution and signatures."""
-    relevant = any(
-        bool(
+    has_fastapi_flags = False
+    relevant = False
+    for _defs, _tests, flags, _file, _module, _config in file_contexts:
+        if (
             {"fastapi", "starlette"}.intersection(
                 getattr(flags, "detected_frameworks", ())
             )
-        )
-        or getattr(flags, "dependency_injected_params", ())
-        or getattr(flags, "dependency_alias_names", ())
-        or getattr(flags, "framework_decorated_lines", ())
-        for _defs, _tests, flags, _file, _module, _config in file_contexts
-    )
+            or getattr(flags, "dependency_injected_params", ())
+            or getattr(flags, "dependency_alias_names", ())
+        ):
+            has_fastapi_flags = True
+            relevant = True
+            break
+        if getattr(flags, "framework_decorated_lines", ()):
+            relevant = True
     if not relevant:
         return None
     from skylos.deadcode.fastapi_dependency_proofs import collect_fastapi_dependencies
     from skylos.deadcode.fastapi_hook_proofs import collect_fastapi_hooks
     from skylos.deadcode.fastapi_liveness import (
         FastAPIAnalysisLimit,
+        FastAPILivenessReport,
         collect_fastapi_liveness,
     )
 
     python_files = [
         Path(file) for file in files if Path(file).suffix in {".py", ".pyi"}
     ]
+    if not has_fastapi_flags:
+        mentions_provider = False
+        for py_path in python_files:
+            source = load_python_source(py_path, MODE_STRICT)
+            if source is None or any(
+                token in source for token in _FASTAPI_SOURCE_TOKENS
+            ):
+                mentions_provider = True
+                break
+        if not mentions_provider:
+            for _defs, _test_flags, flags, file, _module, _config in file_contexts:
+                if Path(file).suffix not in {".py", ".pyi"}:
+                    continue
+                flags.fastapi_candidate_lines = set()
+                flags.fastapi_dependency_parameters = set()
+                flags.fastapi_callback_parameters = set()
+            return FastAPILivenessReport(complete=True)
+
     parsed = parse_python_files(python_files)
     report = collect_fastapi_liveness(
         definitions,
@@ -118,6 +158,7 @@ def reconcile_fastapi_evidence(
     except FastAPIAnalysisLimit as error:
         return report.project.incomplete(str(error))
 
+    resolved_cache: dict[str, str] = {}
     candidates = set(report.candidates)
     roots = set(report.roots)
     uncertain = set(getattr(report, "uncertain", ()))
@@ -127,7 +168,7 @@ def reconcile_fastapi_evidence(
         for definition in definitions.values():
             if definition.type not in {"function", "method", "class"}:
                 continue
-            site = definition_site(definition)
+            site = definition_site(definition, resolved_cache)
             if site not in candidates:
                 continue
             if _independent_framework_decorator(definition, report):
@@ -145,7 +186,7 @@ def reconcile_fastapi_evidence(
             definition.type != "variable" or not report.launch_bindings
         ):
             continue
-        site = definition_site(definition)
+        site = definition_site(definition, resolved_cache)
         if (
             definition.type in {"function", "method", "class"}
             and site in report.launch_roots
@@ -185,9 +226,13 @@ def reconcile_fastapi_evidence(
     injected = set(getattr(report, "injected_parameters", ()))
     callback_parameters = set(getattr(report, "callback_parameters", ()))
     for _defs, _test_flags, flags, file, _module, _config in file_contexts:
-        filename = str(Path(file).resolve())
         if Path(file).suffix not in {".py", ".pyi"}:
             continue
+        file_str = str(file)
+        filename = resolved_cache.get(file_str)
+        if filename is None:
+            filename = str(Path(file_str).resolve())
+            resolved_cache[file_str] = filename
         managed = {line for path, line in candidates - independent if path == filename}
         proven = {line for path, line in roots if path == filename}
         flags.framework_decorated_lines.difference_update(managed)

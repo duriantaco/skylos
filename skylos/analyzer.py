@@ -87,6 +87,7 @@ from skylos.analysis.finding_filter import (
 )
 from skylos.core.file_discovery import (
     discover_source_files,
+    exclusion_matcher,
     find_git_root,
     should_exclude_path,
 )
@@ -128,7 +129,9 @@ from skylos.analysis.file_worker import process_file
 
 from skylos.scale.parallel_static import (
     WORKER_CRASH_MESSAGE,
+    WORKER_TIMEOUT_MESSAGE,
     WorkerCrash,
+    WorkerTimeout,
     run_proc_file_parallel,
 )
 
@@ -812,9 +815,17 @@ _REFERENCE_LANGUAGE_FAMILIES = {
 
 
 def _reference_language_family(filename):
-    if not isinstance(filename, (str, Path)):
+    if isinstance(filename, Path):
+        return _REFERENCE_LANGUAGE_FAMILIES.get(filename.suffix.lower())
+    if not isinstance(filename, str):
         return None
-    return _REFERENCE_LANGUAGE_FAMILIES.get(Path(filename).suffix.lower())
+    if filename.endswith(("/", "\\")):
+        return _REFERENCE_LANGUAGE_FAMILIES.get(Path(filename).suffix.lower())
+    slash = max(filename.rfind("/"), filename.rfind("\\"))
+    dot = filename.rfind(".", slash + 1)
+    if dot <= slash + 1:
+        return None
+    return _REFERENCE_LANGUAGE_FAMILIES.get(filename[dot:].lower())
 
 
 _HTML_PARSER_CALLBACKS = {
@@ -946,6 +957,7 @@ def _iter_secret_config_candidates(
     root: Path,
     scan_target,
     changed_files: set[str] | None,
+    exclude_folders=None,
 ):
     if changed_files is not None:
         for candidate in _normalize_secret_changed_files(
@@ -954,11 +966,27 @@ def _iter_secret_config_candidates(
             yield Path(candidate)
         return
 
+    matcher = exclusion_matcher(root, exclude_folders) if exclude_folders else None
     for target in _absolute_secret_scan_targets(scan_target):
         if target.is_file() or target.is_symlink() or not target.is_dir():
             yield target
         elif target.is_dir():
-            yield from target.rglob("*")
+            for dirpath, dirnames, filenames in os.walk(target):
+                base = Path(dirpath)
+                kept = []
+                for dirname in sorted(dirnames):
+                    child = base / dirname
+                    if child.is_symlink():
+                        continue
+                    if matcher is not None and matcher(child):
+                        continue
+                    kept.append(dirname)
+                dirnames[:] = kept
+                for filename in sorted(filenames):
+                    candidate = base / filename
+                    if matcher is not None and matcher(candidate):
+                        continue
+                    yield candidate
 
 
 def _absolute_secret_scan_targets(scan_target) -> tuple[Path, ...]:
@@ -1257,7 +1285,10 @@ def _scan_secret_config_candidates(
     from itertools import chain
 
     for candidate in chain(
-        _iter_secret_config_candidates(root, scan_target, changed_files), included
+        _iter_secret_config_candidates(
+            root, scan_target, changed_files, exclude_folders=excluded
+        ),
+        included,
     ):
         findings.extend(
             _scan_secret_config_candidate(
@@ -2326,11 +2357,16 @@ class Skylos:
 
             try:
                 rust_files = _fast_discover(str(p), ext_list, simple_excludes)
+                exclude_match = (
+                    exclusion_matcher(root, exclude_folders)
+                    if exclude_folders
+                    else None
+                )
                 all_files = [
-                    Path(f)
+                    fp
                     for f in rust_files
-                    if Path(f).suffix.lower() in exts
-                    and not should_exclude_path(Path(f), root, exclude_folders)
+                    if (fp := Path(f)).suffix.lower() in exts
+                    and (exclude_match is None or not exclude_match(fp))
                 ]
             except Exception:
                 all_files = discover_source_files(
@@ -2849,9 +2885,6 @@ class Skylos:
             owner_key = class_key_by_name_file.get((owner, filename))
             return owner_key in dead_classes
 
-        changed = True
-        iterations = 0
-        max_iterations = 100
         # Definitions this pass zeroed, with the references they had. A
         # later rescue of their caller (grep verification) must restore them.
         killed = {}
@@ -2877,44 +2910,75 @@ class Skylos:
         self._transitive_dead_class_keys = class_key_by_name_file
         self._transitive_dead_filename = resolved_filename
 
-        while changed and iterations < max_iterations:
-            changed = False
-            iterations += 1
+        from collections import deque
 
-            for key, defn in self.defs.items():
-                if key in dead_set:
-                    continue
+        # Reverse index from dead caller key (and owner class key) to candidate callees
+        # so propagation visits only neighbors of newly-dead definitions: O(V + E).
+        callees_by_caller_key = defaultdict(list)
+        callees_by_owner_key = defaultdict(list)
+        for key, defn in self.defs.items():
+            if key in dead_set:
+                continue
+            if defn.type not in ("function", "method", "class", "type"):
+                continue
+            if defn.references == 0 or defn.is_exported or not defn.called_by:
+                continue
+            filename = resolved_filename(defn.filename)
+            for caller in defn.called_by:
+                caller_key = key_for_caller(caller, defn)
+                if caller_key is not None:
+                    callees_by_caller_key[caller_key].append(key)
+                if "." in caller:
+                    owner = caller.rsplit(".", 1)[0]
+                    owner_key = class_key_by_name_file.get((owner, filename))
+                    if owner_key is not None:
+                        callees_by_owner_key[owner_key].append(key)
 
-                if defn.type not in ("function", "method", "class", "type"):
-                    continue
-                if defn.references == 0:
-                    continue
-                if defn.is_exported:
-                    continue
+        worklist = deque()
+        queued = set()
 
-                if not defn.called_by:
-                    continue
+        def enqueue_dependents(dead_key):
+            for callee_key in callees_by_caller_key.get(dead_key, ()):
+                if callee_key not in dead_set and callee_key not in queued:
+                    queued.add(callee_key)
+                    worklist.append(callee_key)
+            if dead_key in dead_classes:
+                for callee_key in callees_by_owner_key.get(dead_key, ()):
+                    if callee_key not in dead_set and callee_key not in queued:
+                        queued.add(callee_key)
+                        worklist.append(callee_key)
 
-                all_callers_dead = True
-                for caller in defn.called_by:
-                    if not is_dead_caller(caller, defn):
-                        all_callers_dead = False
-                        break
+        for initial_dead in list(dead_set):
+            enqueue_dependents(initial_dead)
 
-                if all_callers_dead:
-                    dead_callers = len(
-                        [c for c in defn.called_by if is_dead_caller(c, defn)]
-                    )
-                    if defn.references <= dead_callers:
-                        dead_set.add(key)
-                        killed[key] = defn.references
-                        defn.references = 0
-                        if defn.type in ("class", "type"):
-                            dead_classes.add(key)
-                        changed = True
+        propagated = 0
+        while worklist:
+            key = worklist.popleft()
+            queued.discard(key)
+            if key in dead_set:
+                continue
+            defn = self.defs[key]
+            if defn.references == 0 or defn.is_exported or not defn.called_by:
+                continue
+            dead_callers = 0
+            all_callers_dead = True
+            for caller in defn.called_by:
+                if is_dead_caller(caller, defn):
+                    dead_callers += 1
+                else:
+                    all_callers_dead = False
+                    break
+            if all_callers_dead and defn.references <= dead_callers:
+                dead_set.add(key)
+                killed[key] = defn.references
+                defn.references = 0
+                if defn.type in ("class", "type"):
+                    dead_classes.add(key)
+                propagated += 1
+                enqueue_dependents(key)
 
         logger.info(
-            f"Transitive dead code propagation: {iterations} iterations, "
+            f"Transitive dead code propagation: {propagated} propagated, "
             f"{len(dead_set)} total dead definitions"
         )
 
@@ -2971,21 +3035,61 @@ class Skylos:
             owner_key = class_keys.get((owner, resolved_filename(callee_defn.filename)))
             return owner_key is None or is_live(owner_key)
 
+        from collections import deque
+
+        callees_by_caller_key = defaultdict(list)
+        callees_by_owner_key = defaultdict(list)
+        worklist = deque()
+        queued = set()
+
+        for key in list(killed):
+            defn = self.defs.get(key)
+            if defn is None or defn.references > 0:
+                killed.pop(key, None)
+                continue
+            filename = resolved_filename(defn.filename)
+            has_live = False
+            for caller in defn.called_by:
+                caller_key = key_for_caller(caller, defn)
+                if caller_key is not None:
+                    callees_by_caller_key[caller_key].append(key)
+                if "." in caller:
+                    owner = caller.rsplit(".", 1)[0]
+                    owner_key = class_keys.get((owner, filename))
+                    if owner_key is not None:
+                        callees_by_owner_key[owner_key].append(key)
+                if not has_live and is_live_caller(caller, defn):
+                    has_live = True
+            if has_live:
+                queued.add(key)
+                worklist.append(key)
+
         restored = 0
-        changed = True
-        while changed:
-            changed = False
-            for key, original in list(killed.items()):
-                defn = self.defs.get(key)
-                if defn is None or defn.references > 0:
-                    killed.pop(key, None)
-                    changed = True
-                    continue
-                if any(is_live_caller(c, defn) for c in defn.called_by):
-                    killed.pop(key, None)
-                    defn.references = max(original, 1)
-                    restored += 1
-                    changed = True
+        while worklist:
+            key = worklist.popleft()
+            queued.discard(key)
+            original = killed.get(key)
+            if original is None:
+                continue
+            defn = self.defs.get(key)
+            if defn is None:
+                killed.pop(key, None)
+                continue
+            if defn.references > 0:
+                killed.pop(key, None)
+                continue
+            if any(is_live_caller(c, defn) for c in defn.called_by):
+                killed.pop(key, None)
+                defn.references = max(original, 1)
+                restored += 1
+                for dependent in callees_by_caller_key.get(key, ()):
+                    if dependent in killed and dependent not in queued:
+                        queued.add(dependent)
+                        worklist.append(dependent)
+                for dependent in callees_by_owner_key.get(key, ()):
+                    if dependent in killed and dependent not in queued:
+                        queued.add(dependent)
+                        worklist.append(dependent)
         return restored
 
     def _class_declares_attr(self, defn, attr_name: str) -> bool:
@@ -3541,6 +3645,9 @@ class Skylos:
 
         tick_every = int(os.getenv("SKYLOS_MARKREFS_TICK", str(MARKREFS_TICK_DEFAULT)))
         rust_project = getattr(self, "_rust_project", None)
+        dart_bound_files = getattr(self, "_dart_bound_files", ())
+        ref_file_str_cache: dict[object, str] = {}
+        ref_file_family_cache: dict[object, str | None] = {}
 
         for ref, ref_file in counted_items(
             self.refs,
@@ -3549,11 +3656,18 @@ class Skylos:
             len(self.refs),
             interval=max(1, tick_every),
         ):
-            ref_family = _source_family(ref_file)
+            ref_file_str = ref_file_str_cache.get(ref_file)
+            if ref_file_str is None:
+                ref_file_str = str(ref_file)
+                ref_file_str_cache[ref_file] = ref_file_str
+                ref_file_family_cache[ref_file] = (
+                    _source_family(ref_file_str)
+                    if isinstance(ref_file, (str, Path))
+                    else None
+                )
+            ref_family = ref_file_family_cache[ref_file]
 
-            if ref_family == "dart" and str(ref_file) in getattr(
-                self, "_dart_bound_files", ()
-            ):
+            if ref_family == "dart" and ref_file_str in dart_bound_files:
                 # The project binder has resolved this file's references in
                 # its Dart library/import scope. Bare-name fallback would
                 # incorrectly credit private members in unrelated libraries.
@@ -3567,7 +3681,7 @@ class Skylos:
                 mark_import_reference(self.defs, ref_file, ref)
                 continue
 
-            if str(ref_file).endswith(_CSHARP_SOURCE_EXTS):
+            if ref_family != "python" and ref_file_str.endswith(_CSHARP_SOURCE_EXTS):
                 if csharp_references.mark(ref, ref_file):
                     continue
                 if ref.startswith("@type:"):
@@ -3664,7 +3778,7 @@ class Skylos:
                     if str(binding.filename) != str(ref_file):
                         binding.references += 1
 
-            file_key = f"{ref_file}:{ref}"
+            file_key = f"{ref_file_str}:{ref}"
             group_targets = None
             if ref_family == "typescript" and not (
                 file_key in self.defs and self.defs[file_key].type == "import"
@@ -4169,29 +4283,32 @@ class Skylos:
                     elif method.simple_name.startswith("action_"):
                         method.references += 1
 
-        referenced_class_prefixes = tuple(
-            f"{name}."
+        referenced_class_names = {
+            name
             for name, definition in self.defs.items()
             if definition.type == "class" and definition.references > 0
-        )
-        for definition in self.defs.values():
-            if definition.type not in ("method", "variable"):
-                continue
+        }
+        if referenced_class_names:
+            for definition in self.defs.values():
+                if definition.type not in ("method", "variable"):
+                    continue
 
-            if definition.references > 0:
-                continue
+                if definition.references > 0:
+                    continue
 
-            if not (
-                definition.simple_name.startswith("visit_")
-                or definition.simple_name.startswith("leave_")
-                or definition.simple_name.startswith("transform_")
-            ):
-                continue
+                if not (
+                    definition.simple_name.startswith("visit_")
+                    or definition.simple_name.startswith("leave_")
+                    or definition.simple_name.startswith("transform_")
+                ):
+                    continue
 
-            if referenced_class_prefixes and definition.name.startswith(
-                referenced_class_prefixes
-            ):
-                definition.references += 1
+                ancestor = definition.name
+                while "." in ancestor:
+                    ancestor = ancestor.rsplit(".", 1)[0]
+                    if ancestor in referenced_class_names:
+                        definition.references += 1
+                        break
 
         http_handler_metadata = {
             "protocol_version",
@@ -4576,6 +4693,7 @@ class Skylos:
         analysis_errors=None,
         include_review_proofs=False,
         review_config=None,
+        include_bulk_context=True,
     ):
         from skylos.reporting.result_builder import build_analysis_result
 
@@ -4611,6 +4729,7 @@ class Skylos:
             analysis_errors=analysis_errors,
             include_review_proofs=include_review_proofs,
             review_config=review_config,
+            include_bulk_context=include_bulk_context,
         )
 
     @releases_python_ast_cache
@@ -4643,7 +4762,9 @@ class Skylos:
         all_advice=True,
         changed_file_exclude_folders=None,
         config_exclude_folders=None,
-    ) -> str:
+        _return_dict=False,
+        _include_bulk_context=True,
+    ) -> str | dict:
         if not isinstance(path, (str, list, tuple)):
             raise TypeError(
                 f"path must be str, list, or tuple, got {type(path).__name__}"
@@ -5432,11 +5553,16 @@ class Skylos:
 
         try:
             start_phase(progress_callback, "file analysis", total=len(files))
+            raw_jobs = os.getenv("SKYLOS_JOBS", "0").strip()
+            try:
+                resolved_jobs = max(0, int(raw_jobs)) if raw_jobs else 0
+            except ValueError:
+                resolved_jobs = 0
             outs = run_proc_file_parallel(
                 files,
                 modmap,
                 extra_visitors=extra_visitors,
-                jobs=int(os.getenv("SKYLOS_JOBS", "0")),
+                jobs=resolved_jobs,
                 progress_callback=progress_callback,
                 custom_rules_data=custom_rules_data,
                 changed_files=changed_files,
@@ -5448,6 +5574,7 @@ class Skylos:
                 config_file=config_file,
                 project_root=project_root,
                 credential_source_locations=credential_source_locations,
+                include_source_lines=bool(enable_secrets),
             )
 
             if os.getenv("SKYLOS_DEBUG"):
@@ -5463,16 +5590,29 @@ class Skylos:
                     )
                 )
 
-            for file, out in counted_items(
-                zip(files, outs), progress_callback, "combining file results", len(files),
-                path_of=lambda item: item[0],
+            for idx, file in counted_items(
+                enumerate(files), progress_callback, "combining file results", len(files),
+                path_of=lambda item: item[1],
             ):
+                out = outs[idx]
+                outs[idx] = None
                 if isinstance(out, WorkerCrash):
                     analysis_errors.append(
                         _analysis_error_payload(
                             file,
                             RuntimeError(WORKER_CRASH_MESSAGE),
                             kind="worker_crash",
+                        )
+                    )
+                    continue
+                if isinstance(out, WorkerTimeout):
+                    analysis_errors.append(
+                        _analysis_error_payload(
+                            file,
+                            RuntimeError(
+                                f"{WORKER_TIMEOUT_MESSAGE} ({out.timeout_seconds:.0f}s)"
+                            ),
+                            kind="worker_timeout",
                         )
                     )
                     continue
@@ -5725,9 +5865,18 @@ class Skylos:
                             elif file_source_lines:
                                 src_lines = file_source_lines
                             else:
-                                src = Path(file).read_text(
-                                    encoding="utf-8", errors="ignore"
+                                src = read_project_text_no_symlink(
+                                    root,
+                                    Path(file),
+                                    max_bytes=MAX_SECRET_CONFIG_BYTES,
+                                    encoding="utf-8",
+                                    errors="ignore",
                                 )
+                                if src is None:
+                                    analysis_errors.append(
+                                        _secret_config_read_error_payload(Path(file))
+                                    )
+                                    continue
                                 src_lines = src.splitlines(True)
                             rel = str(Path(file).relative_to(root))
                             f_ignore = per_file_ignore_lines.get(str(file), set())
@@ -5784,6 +5933,7 @@ class Skylos:
                         except Exception:
                             logger.debug("Secret scan failed for file", exc_info=True)
 
+            del outs
             if enable_secrets and _secrets_scan_ctx is not None:
                 start_phase(progress_callback, "configuration secrets")
                 scanned = set(secret_scanned_files)
@@ -6086,23 +6236,39 @@ class Skylos:
                         class_methods[class_name] = set()
                     class_methods[class_name].add(method_name)
 
-        for class_name, methods in class_methods.items():
-            if class_name in self._global_protocol_classes:
-                continue
+        eligible_protocols = {
+            proto_name: proto_methods
+            for proto_name, proto_methods in self._global_protocol_method_names.items()
+            if proto_methods and len(proto_methods) >= 3
+        }
+        if eligible_protocols:
+            method_to_protocols = defaultdict(list)
+            for proto_name, proto_methods in eligible_protocols.items():
+                for method_name in proto_methods:
+                    method_to_protocols[method_name].append(proto_name)
 
-            if class_name in self._global_protocol_implementers:
-                continue
-
-            for protocol_methods in self._global_protocol_method_names.values():
-                if not protocol_methods or len(protocol_methods) < 3:
+            for class_name, methods in class_methods.items():
+                if class_name in self._global_protocol_classes:
                     continue
 
-                matching = methods & protocol_methods
-                match_ratio = len(matching) / len(protocol_methods)
+                if class_name in self._global_protocol_implementers:
+                    continue
 
-                if match_ratio >= 0.7 and len(matching) >= 3:
-                    self._duck_typed_implementers.add(class_name)
-                    break
+                if len(methods) < 3:
+                    continue
+
+                overlap_counts = Counter()
+                for method_name in methods:
+                    for proto_name in method_to_protocols.get(method_name, ()):
+                        overlap_counts[proto_name] += 1
+
+                for proto_name, match_count in overlap_counts.items():
+                    if match_count < 3:
+                        continue
+                    proto_len = len(eligible_protocols[proto_name])
+                    if (match_count / proto_len) >= 0.7:
+                        self._duck_typed_implementers.add(class_name)
+                        break
 
         self._dotted_variable_simple_name_counts = Counter(
             definition.simple_name
@@ -7275,17 +7441,27 @@ class Skylos:
             framework_entry_points=self._ts_framework_entry_points,
         )
         if dead_ts_modules:
+            realpath_cache = {}
+
+            def _cached_realpath(raw_path) -> str:
+                key = str(raw_path)
+                resolved = realpath_cache.get(key)
+                if resolved is None:
+                    resolved = os.path.realpath(key)
+                    realpath_cache[key] = resolved
+                return resolved
+
             local_import_reads = {
-                (definition.simple_name, os.path.realpath(str(definition.filename)))
+                (definition.simple_name, _cached_realpath(definition.filename))
                 for definition in self.defs.values()
                 if definition.type == "import"
-                and os.path.realpath(str(definition.filename)) in dead_ts_modules
+                and _cached_realpath(definition.filename) in dead_ts_modules
             }
             self.refs = [
                 (name, filename)
                 for name, filename in self.refs
-                if os.path.realpath(str(filename)) not in dead_ts_modules
-                or (name, os.path.realpath(str(filename))) in local_import_reads
+                if (real := _cached_realpath(filename)) not in dead_ts_modules
+                or (name, real) in local_import_reads
             ]
         reexport_context = discover_ts_reexport_context(
             files,
@@ -7727,6 +7903,7 @@ class Skylos:
             analysis_errors=analysis_errors,
             include_review_proofs=include_review_proofs,
             review_config=project_cfg,
+            include_bulk_context=_include_bulk_context,
         )
         result["analysis_summary"]["enum_member_analysis"] = enum_member_coverage
         result["analysis_summary"]["namespace_member_analysis"] = (
@@ -7795,6 +7972,8 @@ class Skylos:
             | normalize_rule_ids(required_config_rules),
         )
 
+        if _return_dict:
+            return result
         return json.dumps(result, indent=2)
 
 
@@ -7900,6 +8079,7 @@ def proc_file(
     credential_source_locations=(),
     go_scan_scope=None,
     csharp_route_facts=None,
+    include_source_lines=True,
 ) -> tuple | None:
     return process_file(
         file_or_args,
@@ -7919,6 +8099,7 @@ def proc_file(
         visitor_class=Visitor,
         test_aware_visitor_class=TestAwareVisitor,
         framework_aware_visitor_class=FrameworkAwareVisitor,
+        include_source_lines=include_source_lines,
     )
 
 
@@ -7965,7 +8146,9 @@ def analyze(
     all_advice=True,
     changed_file_exclude_folders=None,
     config_exclude_folders=None,
-) -> str:
+    _return_dict=False,
+    _include_bulk_context=True,
+) -> str | dict:
     return Skylos().analyze(
         path,
         thr=conf,
@@ -7994,6 +8177,8 @@ def analyze(
         all_advice=all_advice,
         changed_file_exclude_folders=changed_file_exclude_folders,
         config_exclude_folders=config_exclude_folders,
+        _return_dict=_return_dict,
+        _include_bulk_context=_include_bulk_context,
     )
 
 

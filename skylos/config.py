@@ -19,6 +19,42 @@ class ConfigError(ValueError):
     """thrown when your selected config file cannot be loaded."""
 
 
+_PLAIN_SCALARS = (str, int, float, bool, type(None), bytes)
+_POOL_CONFIG_MEMO: dict | None = None
+
+
+def enable_pool_config_memo() -> None:
+    """Enable per-directory config reuse for a short-lived worker process."""
+    global _POOL_CONFIG_MEMO
+    _POOL_CONFIG_MEMO = {}
+
+
+def _clone_config_data(value):
+    if isinstance(value, _PLAIN_SCALARS):
+        return value
+    if isinstance(value, dict):
+        return {k: _clone_config_data(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clone_config_data(item) for item in value]
+    if isinstance(value, set):
+        return {_clone_config_data(item) for item in value}
+    if isinstance(value, tuple):
+        return tuple(_clone_config_data(item) for item in value)
+    return copy.deepcopy(value)
+
+
+def _clone_loaded_config(cfg: dict) -> dict:
+    cloned = _clone_config_data(dict(cfg))
+    if isinstance(cfg, _LoadedConfig):
+        return _LoadedConfig(
+            cloned,
+            dependency_baseline_locked=cfg._dependency_baseline_locked,
+            synced_gate=cfg._synced_gate,
+            unused_synced_gate=cfg._unused_synced_gate,
+        )
+    return cloned
+
+
 class _LoadedConfig(dict):
     """Config data with loader-owned policy provenance, outside editable keys."""
 
@@ -240,8 +276,41 @@ def load_config(start_path, config_file=None) -> dict:
         current = current.parent
 
     explicit_config = resolve_config_file_path(config_file)
-    operator_synced_cfg = load_operator_synced_policy()
     policy_base = os.environ.get(POLICY_BASE_ENV_VAR)
+    synced_policy_env = os.environ.get(SYNCED_POLICY_ENV_VAR) or ""
+    memo_key = (
+        "load_config",
+        str(current),
+        str(explicit_config) if explicit_config is not None else "",
+        synced_policy_env,
+        policy_base or "",
+    )
+    if _POOL_CONFIG_MEMO is not None:
+        cached = _POOL_CONFIG_MEMO.get(memo_key)
+        if cached is not None:
+            return _clone_loaded_config(cached)
+        loaded = _load_config_uncached(current, explicit_config, policy_base)
+        if len(_POOL_CONFIG_MEMO) >= 2048:
+            _POOL_CONFIG_MEMO.clear()
+        _POOL_CONFIG_MEMO[memo_key] = loaded
+        return _clone_loaded_config(loaded)
+
+    from skylos.analysis.ast_cache import in_python_ast_cache_session, run_memo
+
+    if in_python_ast_cache_session():
+        loaded = run_memo(
+            memo_key,
+            lambda: _load_config_uncached(current, explicit_config, policy_base),
+        )
+        return _clone_loaded_config(loaded)
+
+    return _load_config_uncached(current, explicit_config, policy_base)
+
+
+def _load_config_uncached(
+    current: Path, explicit_config: Path | None, policy_base: str | None
+) -> dict:
+    operator_synced_cfg = load_operator_synced_policy()
     if policy_base:
         from skylos.cicd.policy import load_base_policy
 
@@ -1147,9 +1216,16 @@ _SKYLOS_IGNORE_RE = re.compile(
 _SKYLOS_RULE_ID_RE = re.compile(r"\bSKY-[A-Z][A-Z0-9-]*\b", re.IGNORECASE)
 
 
+_NOQA_CODE_RE = re.compile(r"\b[A-Z]+\d+\b", re.IGNORECASE)
+
+
 def get_noqa_codes_by_line(source) -> dict[int, set[str]]:
+    if "#" not in source or "noqa" not in source.lower():
+        return {}
     codes_by_line: dict[int, set[str]] = {}
     for i, line in enumerate(source.splitlines(), start=1):
+        if "#" not in line or "noqa" not in line.lower():
+            continue
         match = _NOQA_RE.search(line)
         if not match:
             continue
@@ -1157,18 +1233,19 @@ def get_noqa_codes_by_line(source) -> dict[int, set[str]]:
         if raw_codes is None:
             codes_by_line[i] = set()
             continue
-        codes = {
-            code.upper()
-            for code in re.findall(r"\b[A-Z]+\d+\b", raw_codes, re.IGNORECASE)
-        }
+        codes = {code.upper() for code in _NOQA_CODE_RE.findall(raw_codes)}
         if codes:
             codes_by_line[i] = codes
     return codes_by_line
 
 
 def get_skylos_ignore_rules_by_line(source) -> dict[int, set[str]]:
+    if "#" not in source or "skylos" not in source.lower():
+        return {}
     rules_by_line: dict[int, set[str]] = {}
     for i, line in enumerate(source.splitlines(), start=1):
+        if "#" not in line or "skylos" not in line.lower():
+            continue
         match = _SKYLOS_IGNORE_RE.search(line)
         if not match or match.group(1) is None:
             continue
@@ -1204,12 +1281,35 @@ class InlineIgnoreLines(set):
 def _collect_ignore_lines(
     source, *, include_code_specific_noqa: bool
 ) -> InlineIgnoreLines:
+    source_lower = source.lower()
+    has_skylos = "skylos" in source_lower
+    has_noqa = "noqa" in source_lower
+    if not has_skylos and not has_noqa:
+        return InlineIgnoreLines()
+    has_pragma = has_skylos and "pragma: no skylos" in source_lower
+
     ignore_lines = set()
     bare_noqa_lines = set()
     in_ignore_block = False
 
     for i, line in enumerate(source.splitlines(), start=1):
+        if in_ignore_block:
+            if has_skylos and "#" in line:
+                line_lower = line.lower()
+                if (
+                    "# skylos: ignore-end" in line_lower
+                    or "# skylos:ignore-end" in line_lower
+                ):
+                    in_ignore_block = False
+            ignore_lines.add(i)
+            continue
+
+        if "#" not in line and not has_pragma:
+            continue
+
         line_lower = line.lower()
+        if "skylos" not in line_lower and "noqa" not in line_lower:
+            continue
 
         if (
             "# skylos: ignore-start" in line_lower
@@ -1218,13 +1318,11 @@ def _collect_ignore_lines(
             in_ignore_block = True
             ignore_lines.add(i)
             continue
-        elif (
-            "# skylos: ignore-end" in line_lower or "# skylos:ignore-end" in line_lower
+        if (
+            "# skylos: ignore-end" in line_lower
+            or "# skylos:ignore-end" in line_lower
         ):
             in_ignore_block = False
-            ignore_lines.add(i)
-            continue
-        elif in_ignore_block:
             ignore_lines.add(i)
             continue
 

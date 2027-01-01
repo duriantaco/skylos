@@ -213,6 +213,23 @@ def _plain_implementation(node, blocked):
     )
 
 
+def _has_typing_overload_import(module) -> bool:
+    for node in ast.walk(module):
+        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module in {
+            "typing",
+            "typing_extensions",
+        }:
+            if any(alias.name == "overload" for alias in node.names):
+                return True
+        elif isinstance(node, ast.Import):
+            if any(
+                alias.name in {"typing", "typing_extensions"}
+                for alias in node.names
+            ):
+                return True
+    return False
+
+
 def overload_groups(module, *, filename=""):
     """Keep unknown decorators, shadowed imports and incomplete .py groups intact.
 
@@ -220,6 +237,8 @@ def overload_groups(module, *, filename=""):
     A runtime module needs its implementation; a .pyi file may contain only the
     type declarations. Nested lexical scopes have independent alias bindings.
     """
+    if not _has_typing_overload_import(module):
+        return []
     groups = []
     mutated = _mutated_names(module)
     stub_file = str(filename).endswith(".pyi")

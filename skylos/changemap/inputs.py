@@ -112,11 +112,20 @@ def _blob_entry(record: str) -> tuple[str, str, int] | None:
     return name, fields[2], int(fields[3])
 
 
+_GIT_ARG_CHUNK = 200
+_MAX_CHANGEMAP_HEAD_BYTES = 2_000_000
+
+
 def _base_sources(context: GitContext, commit: str, paths: list[str]) -> dict[str, str]:
     if not paths:
         return {}
-    records = _split_z(_run(context, "ls-tree", "-l", "-z", commit, "--", *paths))
-    entries = [entry for entry in map(_blob_entry, records) if entry is not None]
+    entries = []
+    for offset in range(0, len(paths), _GIT_ARG_CHUNK):
+        chunk = paths[offset : offset + _GIT_ARG_CHUNK]
+        records = _split_z(_run(context, "ls-tree", "-l", "-z", commit, "--", *chunk))
+        entries.extend(entry for entry in map(_blob_entry, records) if entry is not None)
+    if not entries:
+        return {}
     try:
         contents = _read_blobs(context, entries)
     except ImpactUnavailable as exc:
@@ -129,6 +138,8 @@ def _head_source(root: Path, path: str) -> str | None:
     if target.is_symlink() or not target.is_file():
         return None
     try:
+        if target.stat().st_size > _MAX_CHANGEMAP_HEAD_BYTES:
+            return None
         return target.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
@@ -177,8 +188,9 @@ def collect_inputs(root: str | Path, base_ref: str) -> ChangeInputs:
     untracked = _split_z(_run(context, "ls-files", "--others", "--exclude-standard", "-z"))
     _classify([(STATUS_ADDED, path) for path in untracked], files, not_mapped)
     modified = sorted(p for p, f in files.items() if f.status == STATUS_MODIFIED)
-    if modified:
-        _parse_hunks(_run(context, "diff", "-U0", "--no-color", "--no-renames", commit, "--", *modified), files)
+    for offset in range(0, len(modified), _GIT_ARG_CHUNK):
+        chunk = modified[offset : offset + _GIT_ARG_CHUNK]
+        _parse_hunks(_run(context, "diff", "-U0", "--no-color", "--no-renames", commit, "--", *chunk), files)
     _fill_sources(context, commit, files)
     tracked = _split_z(_run(context, "ls-files", "-z"))
     project = {
