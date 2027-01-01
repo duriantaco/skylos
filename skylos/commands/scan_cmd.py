@@ -2803,17 +2803,20 @@ def _run_scan_command(
         )
         _print_upgrade_notice(console)
 
+    from skylos.analysis.errors import analysis_result_incomplete
+
+    scan_incomplete = analysis_result_incomplete(result)
     if (
         getattr(args, "diff", None)
         and changed_ranges
-        and not result.get("analysis_errors")
+        and not scan_incomplete
         and not any(result.get(category) for category in _DIFF_FINDING_CATEGORIES)
     ):
         console.print("[good]No issues found on changed lines.[/good]")
     elif (
         changed_files
         and not getattr(args, "diff", None)
-        and not result.get("analysis_errors")
+        and not scan_incomplete
         and not any(result.get(category) for category in _DIFF_FINDING_CATEGORIES)
     ):
         console.print("[good]No issues found in changed files.[/good]")

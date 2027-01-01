@@ -7670,6 +7670,10 @@ class Skylos:
                     and not first_is_symlink
                 ):
                     try:
+                        from skylos.core.dependency_registry_coverage import (
+                            build_dependency_import_notes,
+                            dependency_registry_verification_check,
+                        )
                         from skylos.rules.ai_defect.manifest_dependency_hallucination import (
                             scan_manifest_dependency_hallucinations,
                         )
@@ -7677,11 +7681,42 @@ class Skylos:
                         manifest_findings = scan_manifest_dependency_hallucinations(
                             no_source_manifest_root,
                         )
+                        dep_notes = build_dependency_import_notes(
+                            manifest_findings=manifest_findings,
+                            project_ignore=project_ignore,
+                        )
+                        if dep_notes is not None:
+                            result["analysis_summary"]["dependency_imports"] = dep_notes
+                        reg_check = dependency_registry_verification_check(dep_notes)
+                        if (
+                            reg_check is not None
+                            and isinstance(self._ai_verification_checks, list)
+                        ):
+                            self._ai_verification_checks.append(reg_check)
                         for finding in manifest_findings:
                             if finding.get("rule_id") in project_ignore:
                                 continue
                             ai_defect_findings.append(finding)
-                    except Exception:
+                    except Exception as exc:
+                        if {"SKY-D222", "SKY-D225"} - project_ignore:
+                            result["analysis_errors"].append(
+                                _analysis_error_payload(
+                                    no_source_manifest_root,
+                                    exc,
+                                    kind="dependency_hallucination_scan_error",
+                                )
+                            )
+                            result["analysis_summary"]["analysis_error_count"] = len(
+                                result["analysis_errors"]
+                            )
+                            if isinstance(self._ai_verification_checks, list):
+                                from skylos.core.dependency_registry_coverage import (
+                                    dependency_registry_error_check,
+                                )
+
+                                self._ai_verification_checks.append(
+                                    dependency_registry_error_check()
+                                )
                         if os.getenv("SKYLOS_DEBUG"):
                             logger.error(
                                 "Manifest dependency scan failed", exc_info=True
@@ -9155,6 +9190,9 @@ class Skylos:
                 progress_callback(0, 1, Path("PHASE: AI defect scan"))
 
             if enable_dependency_hallucinations:
+                dep_findings = None
+                manifest_findings = None
+                dep_py_file_count = 0
                 try:
                     from skylos.rules.ai_defect.dependency_hallucination import (
                         merge_repeated_dependency_findings,
@@ -9165,18 +9203,11 @@ class Skylos:
                     py_files = [
                         f for f in files if str(f).lower().endswith((".py", ".pyi", ".pyw"))
                     ]
+                    dep_py_file_count = len(py_files)
                     if py_files:
                         dep_findings = scan_python_dependency_hallucinations(
                             project_root, py_files
                         )
-                        unverified = getattr(dep_findings, "unverified_imports", {})
-                        if unverified:
-                            # Imports that could not be verified are a
-                            # summary note, never findings.
-                            self._dependency_import_notes = {
-                                "unverified_import_count": len(unverified),
-                                "unverified_imports": sorted(unverified)[:25],
-                            }
                         reported_dependencies = []
                         suppressed_before = len(all_suppressed)
                         _extend_unsuppressed_ai_defect_findings(
@@ -9195,7 +9226,26 @@ class Skylos:
                                 reported_dependencies, project_root
                             )
                         )
-                except Exception:
+                except Exception as exc:
+                    if dep_py_file_count and "SKY-D222" not in project_ignore:
+                        analysis_errors.append(
+                            _analysis_error_payload(
+                                project_root,
+                                exc,
+                                kind="dependency_hallucination_scan_error",
+                            )
+                        )
+                        if isinstance(self._ai_verification_checks, list):
+                            from skylos.core.dependency_registry_coverage import (
+                                dependency_registry_error_check,
+                            )
+
+                            self._ai_verification_checks.append(
+                                dependency_registry_error_check(
+                                    languages=("python",),
+                                    applicable_files=dep_py_file_count,
+                                )
+                            )
                     if os.getenv("SKYLOS_DEBUG"):
                         logger.error(traceback.format_exc())
 
@@ -9263,9 +9313,47 @@ class Skylos:
                         all_ai_defects=all_ai_defects,
                         all_suppressed=all_suppressed,
                     )
-                except Exception:
+                except Exception as exc:
+                    if {"SKY-D222", "SKY-D225"} - project_ignore:
+                        analysis_errors.append(
+                            _analysis_error_payload(
+                                project_root,
+                                exc,
+                                kind="dependency_hallucination_scan_error",
+                            )
+                        )
+                        if isinstance(self._ai_verification_checks, list):
+                            from skylos.core.dependency_registry_coverage import (
+                                dependency_registry_error_check,
+                            )
+
+                            self._ai_verification_checks.append(
+                                dependency_registry_error_check()
+                            )
                     if os.getenv("SKYLOS_DEBUG"):
                         logger.error(traceback.format_exc())
+
+                from skylos.core.dependency_registry_coverage import (
+                    build_dependency_import_notes,
+                    dependency_registry_verification_check,
+                )
+
+                dep_notes = build_dependency_import_notes(
+                    dep_findings=dep_findings,
+                    manifest_findings=manifest_findings,
+                    project_ignore=project_ignore,
+                )
+                if dep_notes is not None:
+                    self._dependency_import_notes = dep_notes
+                reg_check = dependency_registry_verification_check(
+                    dep_notes,
+                    applicable_files=dep_py_file_count,
+                )
+                if (
+                    reg_check is not None
+                    and isinstance(self._ai_verification_checks, list)
+                ):
+                    self._ai_verification_checks.append(reg_check)
 
             _ai_py_files = [
                 f for f in files if str(f).lower().endswith((".py", ".pyi", ".pyw"))

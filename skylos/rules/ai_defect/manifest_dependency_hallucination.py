@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import os
@@ -13,6 +14,10 @@ from difflib import SequenceMatcher
 from typing import Any, Callable
 from urllib.parse import quote, urlsplit
 
+from skylos.core.dependency_registry_coverage import (
+    open_registry_url,
+    response_http_status,
+)
 from skylos.core.fast_paths import ParentResolver, relative_parts
 from skylos.core.safe_cache_io import (
     load_project_json_cache,
@@ -51,6 +56,12 @@ STATUS_MISSING_VERSION = "missing_version"
 STATUS_SUSPICIOUS_EXISTING = "suspicious_existing"
 STATUS_PRIVATE_OR_UNVERIFIED = "private_or_unverified"
 STATUS_UNKNOWN = "unknown"
+SUPPORTED_REGISTRY_ECOSYSTEMS = frozenset({ECOSYSTEM_PYPI, ECOSYSTEM_NPM, ECOSYSTEM_GO})
+_REGISTRY_KEY_BY_ECOSYSTEM = {
+    ECOSYSTEM_PYPI: "pypi",
+    ECOSYSTEM_NPM: "npm",
+    ECOSYSTEM_GO: "go",
+}
 # 3: Go module paths and versions are case-escaped for the module proxy.
 # Version-2 caches can hold a false "missing" for every Go module path with an
 # uppercase letter (github.com/BurntSushi/toml), and "missing" never expires.
@@ -186,19 +197,77 @@ StatusChecker = Callable[[str, str, str, dict[str, Any]], str]
 logger = logging.getLogger(__name__)
 
 
+class ManifestDependencyFindings(list):
+    """Manifest dependency findings plus failed registry lookup metadata."""
+
+    def __init__(
+        self,
+        findings: list[dict[str, Any]] = (),
+        *,
+        registry_unreachable: bool = False,
+        registries_unreachable: tuple[str, ...] | list[str] | set[str] = (),
+        unverified_dependencies: tuple[dict[str, Any], ...] | list[dict[str, Any]] = (),
+    ):
+        super().__init__(findings)
+        self.registry_unreachable = bool(registry_unreachable)
+        self.registries_unreachable = tuple(sorted(set(registries_unreachable)))
+        self.unverified_dependencies = tuple(unverified_dependencies)
+
+
+def _is_checkable_manifest_dependency(dependency: dict[str, Any]) -> bool:
+    ecosystem = str(dependency.get("ecosystem") or "")
+    name = str(dependency.get("name") or "")
+    version = str(dependency.get("version") or "")
+    if ecosystem == ECOSYSTEM_PYPI:
+        return _safe_pypi_package_path(name) is not None
+    if ecosystem == ECOSYSTEM_NPM:
+        return (
+            _safe_npm_package_path(name) is not None
+            and _classify_npm_registry_spec(version) is not None
+        )
+    if ecosystem == ECOSYSTEM_GO:
+        return (
+            _safe_go_module_path(name) is not None
+            and go_proxy_escape(_go_version(version)) is not None
+        )
+    return False
+
+
+def _record_unverified_manifest_dependency(
+    dependency: dict[str, Any],
+    registries_unreachable: set[str],
+    unverified_dependencies: list[dict[str, Any]],
+) -> None:
+    if not _is_checkable_manifest_dependency(dependency):
+        return
+    ecosystem = str(dependency.get("ecosystem") or "")
+    registries_unreachable.add(_REGISTRY_KEY_BY_ECOSYSTEM[ecosystem])
+    unverified_dependencies.append(
+        {
+            "ecosystem": ecosystem,
+            "name": str(dependency.get("name") or ""),
+            "version": str(dependency.get("version") or ""),
+            "file": str(dependency.get("file") or ""),
+            "line": int(dependency.get("line") or 1),
+        }
+    )
+
+
 def scan_manifest_dependency_hallucinations(
     repo_root: str | Path | None,
     *,
     status_checker: StatusChecker | None = None,
-) -> list[dict[str, Any]]:
+) -> ManifestDependencyFindings:
     findings: list[dict[str, Any]] = []
+    registries_unreachable: set[str] = set()
+    unverified_dependencies: list[dict[str, Any]] = []
     root = _repo_root(repo_root)
     if root is None:
-        return findings
+        return ManifestDependencyFindings()
 
     dependencies = _collect_manifest_dependencies(root)
     if not dependencies:
-        return findings
+        return ManifestDependencyFindings()
 
     cache = _load_version_cache(root)
     checker = _status_checker(status_checker)
@@ -236,6 +305,10 @@ def scan_manifest_dependency_hallucinations(
             cache_changed = True
 
         state = normalize_dependency_truth_state(status)
+        if state == DependencyTruthState.UNKNOWN:
+            _record_unverified_manifest_dependency(
+                dependency, registries_unreachable, unverified_dependencies
+            )
         reason = ""
         if state == DependencyTruthState.PRESENT:
             reason = _suspicious_existing_dependency_reason(
@@ -251,7 +324,12 @@ def scan_manifest_dependency_hallucinations(
     if cache_changed:
         _save_version_cache(root, cache)
 
-    return findings
+    return ManifestDependencyFindings(
+        findings,
+        registry_unreachable=bool(unverified_dependencies),
+        registries_unreachable=registries_unreachable,
+        unverified_dependencies=unverified_dependencies,
+    )
 
 
 def check_dependency_version_status(
@@ -2250,16 +2328,22 @@ def _registry_http_status(url: str, *, user_agent: str) -> int | None:
             raise ValueError("Registry URL host is not allowed")
         request = urllib.request.Request(url, method="HEAD")
         request.add_header("User-Agent", user_agent)
-        with urllib.request.urlopen(  # skylos: ignore[SKY-D216] fixed registry host
+        with open_registry_url(
             request,
+            allowed_hosts=frozenset(ALLOWED_REGISTRY_HOSTS),
             timeout=5,
-        ):
-            pass
+        ) as response:
+            return response_http_status(response)
     except urllib.error.HTTPError as exc:
         return exc.code
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+    except (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        TimeoutError,
+        OSError,
+        ValueError,
+    ):
         return None
-    return 200
 
 
 def _allowed_registry_url(url: str) -> bool:

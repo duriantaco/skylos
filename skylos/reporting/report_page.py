@@ -31,6 +31,10 @@ _COVERAGE_REASONS = {
         "AI-code checks: some languages in this repository have no "
         "verification yet, so AI-code findings may be missing for them."
     ),
+    "dependency_registry_unreachable": (
+        "Dependency existence check: could not reach the package registry to "
+        "verify unresolved imports or pinned packages."
+    ),
     "dead_code_verification_incomplete": (
         "Dead code: the text-search double-check did not finish; some "
         "candidates were not verified."
@@ -128,6 +132,8 @@ def _coverage_gaps(result, summary) -> list[str]:
         text = _COVERAGE_REASONS.get(str(reason))
         if reason == "ai_verification_incomplete":
             text = _ai_verification_gap(result) or text
+        elif reason == "dependency_registry_unreachable":
+            text = _dependency_registry_gap(result) or text
         if text and text not in gaps:
             gaps.append(text)
     errors = result.get("analysis_errors")
@@ -159,6 +165,25 @@ def _ai_verification_gap(result):
         "AI-code checks: not available for "
         + ", ".join(languages)
         + " files, so AI-code mistakes there are not reported."
+    )
+
+
+def _dependency_registry_gap(result):
+    dep_imports = _mapping(
+        _mapping(result.get("analysis_summary")).get("dependency_imports")
+    )
+    if dep_imports.get("registry_unreachable") is not True:
+        return None
+    from skylos.core.dependency_registry_coverage import (
+        dependency_registry_summary_text,
+    )
+
+    registries = dep_imports.get("registries_unreachable") or ()
+    count = dep_imports.get("registry_unverified_count") or 0
+    return (
+        "Dependency existence check: "
+        + dependency_registry_summary_text(registries, count)
+        + "."
     )
 
 
