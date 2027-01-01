@@ -364,7 +364,9 @@ def _submission_options(file, index, proc_kwargs, activity_flags):
 
 def _wait_for_worker(done, pending, indexes, flags, active, timeout):
     idle = _worker_idle_timeout()
-    if not timeout:
+    if not timeout or flags is None:
+        if timeout:
+            idle = timeout if idle is None else min(idle, timeout)
         try:
             return done.get(timeout=idle)
         except Empty as exc:
@@ -372,22 +374,26 @@ def _wait_for_worker(done, pending, indexes, flags, active, timeout):
     started = time.monotonic()
     poll = min(1.0, max(0.05, timeout / 4))
     while True:
-        try:
-            wait_for = poll if idle is None else min(poll, idle)
-            return done.get(timeout=wait_for)
-        except Empty:
-            now = time.monotonic()
-        if idle is not None and now - started >= idle:
-            raise _PoolTimeout(list(pending.values()))
-        if flags is None:
-            if now - started >= timeout:
+        now = time.monotonic()
+        wait_for = poll
+        if idle is not None:
+            wait_for = min(wait_for, idle - (now - started))
+            if wait_for <= 0:
                 raise _PoolTimeout(list(pending.values()))
-            continue
+        # A busy completion queue may never be empty while one file is stuck.
         for future, index in indexes.items():
             if not flags[index]:
                 active.pop(index, None)
-            elif now - active.setdefault(index, now) >= timeout and not future.done():
+                continue
+            remaining = timeout - (now - active.setdefault(index, now))
+            if remaining > 0:
+                wait_for = min(wait_for, remaining)
+            elif not future.done():
                 raise _PoolTimeout(list(pending.values()))
+        try:
+            return done.get(timeout=wait_for)
+        except Empty:
+            continue
 
 
 def _drain_pool(
@@ -473,6 +479,13 @@ def _drain_pool(
             if broken:
                 broken.extend(pending.values())
                 break
+    except _PoolTimeout as exc:
+        # Completed siblings can still be waiting in the queue when a file expires.
+        for future in tuple(indexes):
+            if future.done():
+                collect(future)
+        exc.files = list(pending.values())
+        raise
     finally:
         untouched.extend(files[next_index:])
 

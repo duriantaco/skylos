@@ -31,7 +31,7 @@ FIELD_RE = re.compile(
     rf"\b(?:val|var)\s+(?P<name>{IDENT})\s*(?::\s*(?P<type>[\w.]+))?\s*(?:=\s*(?P<ctor>[A-Z][\w.]*)\s*[(<])?"
 )
 PARAM_RE = re.compile(
-    rf"^\s*(?P<annotations>(?:@[^\s(]+(?:\([^)]*\))?\s*)*)"
+    rf"^\s*(?P<annotations>(?:@[^\s(@]+(?:\([^)]*\))?\s*)*)"
     rf"(?:(?:private|public|internal|protected|override|vararg|val|var|crossinline|noinline)\s+)*"
     rf"(?P<name>{IDENT})\s*:\s*(?P<type>.+?)\s*(?:=.*)?$",
     re.DOTALL,
