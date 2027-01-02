@@ -273,21 +273,16 @@ def scan_manifest_dependency_hallucinations(
     checker = _status_checker(status_checker)
     cache_changed = False
 
-    import time
-
     unique_dependencies = _unique_dependencies(dependencies)
-    use_network_budget = status_checker is None
-    deadline = time.monotonic() + 30.0
-    consecutive_network_failures = 0
     for dependency in unique_dependencies:
         status = dependency.get("dependency_truth_state")
         if status is None:
             status = _cached_dependency_status(dependency, cache)
         if status is None:
-            if use_network_budget and (
-                consecutive_network_failures >= 3 or time.monotonic() >= deadline
+            if status_checker is None and not _is_checkable_manifest_dependency(
+                dependency
             ):
-                status = "unknown"
+                status = STATUS_UNKNOWN
             else:
                 status = checker(
                     str(dependency["ecosystem"]),
@@ -295,11 +290,6 @@ def scan_manifest_dependency_hallucinations(
                     str(dependency["version"]),
                     cache,
                 )
-                if use_network_budget:
-                    if status == "unknown":
-                        consecutive_network_failures += 1
-                    else:
-                        consecutive_network_failures = 0
         status = _status_for_dependency_spec(dependency, status)
         if _record_dependency_status(dependency, cache, status):
             cache_changed = True
@@ -359,7 +349,23 @@ def _repo_root(value: str | Path | None) -> Path | None:
 def _status_checker(status_checker: StatusChecker | None) -> StatusChecker:
     if status_checker is not None:
         return status_checker
-    return check_dependency_version_status
+
+    import time
+
+    # Keep the overall limit, but an outage at one registry says nothing
+    # about another. Only supported public requests reach this checker.
+    deadline = time.monotonic() + 30.0
+    failures: dict[str, int] = {}
+
+    def check(ecosystem: str, name: str, version: str, cache: dict[str, Any]) -> str:
+        count = failures.get(ecosystem, 0)
+        if count >= 3 or time.monotonic() >= deadline:
+            return STATUS_UNKNOWN
+        status = check_dependency_version_status(ecosystem, name, version, cache)
+        failures[ecosystem] = count + 1 if status == STATUS_UNKNOWN else 0
+        return status
+
+    return check
 
 
 def _collect_manifest_dependencies(root: Path) -> list[dict[str, Any]]:

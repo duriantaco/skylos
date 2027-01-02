@@ -160,6 +160,35 @@ jobs:
               for cls in vars(ast).values():
                   if isinstance(cls, type) and issubclass(cls, tokens):
                       ForkingPickler.register(cls, reduce_token)
+
+              # On older PR bases unsupported manifests consume the failure limit.
+              # Keep every dependency, but issue public requests before those entries.
+              from skylos.rules.ai_defect import manifest_dependency_hallucination as manifests
+              from skylos.rules.ai_defect import dependency_hallucination as imports
+              if manifests._status_checker(None) is manifests.check_dependency_version_status:
+                  print("Scheduling public registry requests first for the installed base", flush=True)
+                  unique = manifests._unique_dependencies
+                  def checkable_first(dependencies):
+                      return sorted(unique(dependencies), key=lambda item:
+                          not manifests._is_checkable_manifest_dependency(item))
+                  manifests._unique_dependencies = checkable_first
+
+                  # Pause the automatic lookup timer while parsing other files.
+                  # Preserve explicit deadlines and all failed requests.
+                  lookup = imports._budgeted_pypi_status
+                  def time_lookup(name, ctx):
+                      if ctx.get("registry_deadline") is not None:
+                          return lookup(name, ctx)
+                      if "_registry_seconds_left" in ctx:
+                          ctx["registry_deadline"] = time.monotonic() + ctx["_registry_seconds_left"]
+                      try:
+                          return lookup(name, ctx)
+                      finally:
+                          deadline = ctx.get("registry_deadline")
+                          if deadline is not None:
+                              ctx["_registry_seconds_left"] = deadline - time.monotonic()
+                              ctx["registry_deadline"] = None
+                  imports._budgeted_pypi_status = time_lookup
           main_thread = threading.main_thread().ident
           def report_progress():
               while True:

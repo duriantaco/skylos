@@ -76,6 +76,28 @@ def test_pypi_failure_limit_keeps_skipped_packages_unverified(monkeypatch):
     assert ctx["registry_unverified"] == set(packages)
 
 
+def test_pypi_budget_counts_lookup_time_across_files(monkeypatch):
+    now = 0.0
+    attempts = []
+
+    def lookup(name, cache):
+        nonlocal now
+        attempts.append(name)
+        now += 5.0
+        return "exists"
+
+    monkeypatch.setattr("time.monotonic", lambda: now)
+    monkeypatch.setattr(dep, "_check_pypi_status", lookup)
+    ctx = {"pypi_cache": {}}
+    for i in range(6):
+        assert dep._tracked_pypi_status(f"pkg{i}", ctx) == "exists"
+        now += 60.0  # Time spent scanning files between requests.
+    assert dep._tracked_pypi_status("pending", ctx) == "unknown"
+    assert attempts == [f"pkg{i}" for i in range(6)]
+    assert ctx["registry_unreachable"] is True
+    assert ctx["registry_unverified"] == {"pending"}
+
+
 def test_pypi_deadline_records_unverified_without_a_request(monkeypatch):
     def unexpected_request(*args):
         raise AssertionError("A lookup started after the registry deadline")
