@@ -29,6 +29,8 @@ from skylos.deadcode._reachability_doors import (
 )
 
 _WORD = re.compile(r"[^\W\d]\w*")
+# Constants can carry runtime names, including doctest calls and "__main__".
+_IGNORED_LEAVES = tuple(kind for kind in _LEAF_AST_TYPES if kind is not ast.Constant)
 _PYTHON_SUFFIXES = (".py", ".pyw", ".pyi")
 _SETTINGS_SUFFIXES = frozenset(
     {
@@ -229,7 +231,7 @@ class RunTimeNames:
             if isinstance(parent, ast.Expr) and ">>>" not in text
             else self._said
         )
-        if text.isidentifier():
+        if text.isascii() and text.isidentifier():
             target.add(text)
             return
         target.update(_WORD.findall(text))
@@ -314,10 +316,10 @@ def _push_parented_children(
             pending.extend(
                 (item, node)
                 for item in value
-                if isinstance(item, ast.AST) and not isinstance(item, _LEAF_AST_TYPES)
+                if isinstance(item, ast.AST) and not isinstance(item, _IGNORED_LEAVES)
             )
             continue
-        if isinstance(value, ast.AST) and not isinstance(value, _LEAF_AST_TYPES):
+        if isinstance(value, ast.AST) and not isinstance(value, _IGNORED_LEAVES):
             pending.append((value, node))
 
 
