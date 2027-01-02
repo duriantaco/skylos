@@ -61,6 +61,41 @@
 * **clean:** keep decorators, the comments and blank lines above, and comments that end a function body when `--comment-out` replaces an unused function or import, so uncommenting the block restores the original code.
 * **clean:** stop leaving a trailing comma when the last name of an import without parentheses is removed or commented out. `from os import getcwd, sep` became invalid Python, and `import os, sys` failed to edit.
 
+## [5.15.0](https://github.com/duriantaco/skylos/compare/v5.14.0...v5.15.0) (2027-01-02)
+
+
+### Features
+
+* **done:** add extra_protected_paths to keep default protections ([#1459](https://github.com/duriantaco/skylos/issues/1459)) ([ae9043d](https://github.com/duriantaco/skylos/commit/ae9043d48c79d3e72a57490f736986f93bf54f87))
+
+
+### Bug Fixes
+
+* **ai-defects:** fail closed when package registries are unreachable ([#1470](https://github.com/duriantaco/skylos/issues/1470)) ([25b42ee](https://github.com/duriantaco/skylos/commit/25b42ee502d1bf41849c2513ce1c59ed6b466868))
+* **ai-defects:** stop skipping package checks ([#1471](https://github.com/duriantaco/skylos/issues/1471)) ([df8e486](https://github.com/duriantaco/skylos/commit/df8e4864ac0a95edf826bfcbf585b87854ce6eac))
+* **deadcode:** follow methods on Django manager get results ([#1456](https://github.com/duriantaco/skylos/issues/1456)) ([e754d42](https://github.com/duriantaco/skylos/commit/e754d42ec5dd7da3d5afc583c7b3a4ac6557bd2c))
+* **deadcode:** keep IPython display methods such as _repr_html_ ([#1460](https://github.com/duriantaco/skylos/issues/1460)) ([5152fa0](https://github.com/duriantaco/skylos/commit/5152fa0be5671f106332930924cbc5a45cd3ffd6))
+* **deadcode:** keep private methods that a subclass calls through self ([#1451](https://github.com/duriantaco/skylos/issues/1451)) ([3dc909f](https://github.com/duriantaco/skylos/commit/3dc909fa599a739aa7230854fde43b5d6a08cff5))
+* **deadcode:** recognize Gunicorn class settings and private Django form fields ([#1467](https://github.com/duriantaco/skylos/issues/1467)) ([33b9fcf](https://github.com/duriantaco/skylos/commit/33b9fcf252d153b6fa51ebb9f46fae1ee843d5ce))
+* **done:** support large protected path lists and block incomplete checks ([#1466](https://github.com/duriantaco/skylos/issues/1466)) ([268d695](https://github.com/duriantaco/skylos/commit/268d6953a598fafd9752706756839fb6ffdb3eed))
+* **hooks:** support Git config-based hooks ([#1452](https://github.com/duriantaco/skylos/issues/1452)) ([9f3282c](https://github.com/duriantaco/skylos/commit/9f3282c77f476d3db82c3c2a1911850534f63006))
+* **scan:** stop reusing stale Python files on Windows ([#1474](https://github.com/duriantaco/skylos/issues/1474)) ([e6bcb6e](https://github.com/duriantaco/skylos/commit/e6bcb6e4c1d0d1d8361e87a29e7d0aadc69c85cd))
+* **setup:** preserve the line endings of the files it edits ([#1463](https://github.com/duriantaco/skylos/issues/1463)) ([a23bc07](https://github.com/duriantaco/skylos/commit/a23bc0790211a6899ae07db81b656068c755e0ca))
+* **setup:** use shared Git helpers for repo checks ([#1468](https://github.com/duriantaco/skylos/issues/1468)) ([1c2d31c](https://github.com/duriantaco/skylos/commit/1c2d31c32b8867e0cf48176fd5339fc2233a7072))
+
+
+### Performance Improvements
+
+* **scan:** bound file analysis and speed up cross-file checks ([#1469](https://github.com/duriantaco/skylos/issues/1469)) ([0465a26](https://github.com/duriantaco/skylos/commit/0465a26deb57af337324bfc7dc5f9145902d5232))
+* **scan:** reduce repeated work in cross-file liveness checks ([#1472](https://github.com/duriantaco/skylos/issues/1472)) ([0b4712a](https://github.com/duriantaco/skylos/commit/0b4712aecb29e79b9d5bfa1f7e754bc6fafb0e6e))
+
+
+### Documentation
+
+* **done:** show how to replay base tests with frozen fixtures ([#1458](https://github.com/duriantaco/skylos/issues/1458)) ([ff84cb6](https://github.com/duriantaco/skylos/commit/ff84cb6b980c9fb071689467daed9edf64ee9fb9))
+* **done:** split the Done gate docs into smaller guides ([#1461](https://github.com/duriantaco/skylos/issues/1461)) ([01aae84](https://github.com/duriantaco/skylos/commit/01aae84f3a838341bd904c60f9fdd7cda9a57b9d))
+* **hooks:** split the agent hooks docs into smaller guides ([#1462](https://github.com/duriantaco/skylos/issues/1462)) ([cd6159b](https://github.com/duriantaco/skylos/commit/cd6159b2bf72af7f84d875ce2dd358b272798192))
+
 ## [5.14.0](https://github.com/duriantaco/skylos/compare/v5.13.0...v5.14.0) (2026-12-29)
 
 
