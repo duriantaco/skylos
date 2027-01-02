@@ -20,37 +20,51 @@ def _change_notifications():
     try:
         kernel = ctypes.WinDLL("kernel32.dll", winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
         watch = kernel.FindFirstChangeNotificationW
+        rearm = kernel.FindNextChangeNotification
         wait = kernel.WaitForSingleObject
         close = kernel.FindCloseChangeNotification
     except (AttributeError, OSError):
         return None
     watch.argtypes = (ctypes.c_wchar_p, ctypes.c_int, ctypes.c_uint32)
     watch.restype = ctypes.c_void_p
+    rearm.argtypes = (ctypes.c_void_p,)
+    rearm.restype = ctypes.c_int
     wait.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
     wait.restype = ctypes.c_uint32
     close.argtypes = (ctypes.c_void_p,)
     close.restype = ctypes.c_int
-    return watch, wait, close
+    return watch, rearm, wait, close
 
 
-def watch_directory(root):
-    """Watch one snapshot until its first change, without reopening every file."""
+def watch_names(root):
+    return _watch(root, _FILE_NOTIFY_CHANGE_FILE_NAME | _FILE_NOTIFY_CHANGE_DIR_NAME)
+
+
+def watch_writes(root):
+    return _watch(root, _FILE_NOTIFY_CHANGE_SIZE | _FILE_NOTIFY_CHANGE_LAST_WRITE)
+
+
+def _watch(root, flags):
     api = _change_notifications()
     if api is None:
         return None
-    watch, wait, close = api
-    flags = (
-        _FILE_NOTIFY_CHANGE_FILE_NAME
-        | _FILE_NOTIFY_CHANGE_DIR_NAME
-        | _FILE_NOTIFY_CHANGE_SIZE
-        | _FILE_NOTIFY_CHANGE_LAST_WRITE
-    )
+    watch, rearm, wait, close = api
     handle = watch(str(root), True, flags)
     if not handle or handle == ctypes.c_void_p(-1).value:
         return None
 
+    active = True
+
     def unchanged():
-        return wait(handle, 0) == _WAIT_TIMEOUT
+        nonlocal active
+        if not active:
+            return False
+        state = wait(handle, 0)
+        if state == _WAIT_TIMEOUT:
+            return True
+        # Rearm before the caller rechecks the files so later writes stay visible.
+        active = state == 0 and bool(rearm(handle))
+        return False
 
     weakref.finalize(unchanged, close, handle)
     return unchanged

@@ -25,9 +25,11 @@ if _WINDOWS_CHANGE_TIME:
     from ._windows_source_stamp import matches_file_stamp
 
 if os.name == "nt":
-    from ._windows_source_stamp import watch_directory as _watch_directory
+    from ._windows_source_stamp import watch_names as _watch_names
+    from ._windows_source_stamp import watch_writes as _watch_writes
 else:
-    _watch_directory = None
+    _watch_names = None
+    _watch_writes = None
 
 _MAX_FILES = 2048
 _MAX_FILE_BYTES = 2_000_000
@@ -64,7 +66,9 @@ class _Snapshot:
     trees: dict[Path, ast.AST]
     complete: bool
     stamps: tuple[tuple[str, tuple[int, ...]], ...]
-    unchanged: Callable[[], bool] | None = None
+    files: tuple[tuple[str, tuple[int, ...]], ...]
+    names_unchanged: Callable[[], bool] | None
+    writes_unchanged: Callable[[], bool] | None
 
     def is_current(self) -> bool:
         for path, stamp in self.stamps:
@@ -199,9 +203,12 @@ def _snapshot_inventory(root: Path):
 
 
 def _build_project_source_snapshot(root: Path):
-    unchanged = None
-    if _watch_directory is not None and in_python_ast_cache_session():
-        unchanged = _watch_directory(root)
+    names = writes = None
+    if in_python_ast_cache_session():
+        if _watch_names is not None:
+            names = _watch_names(root)
+        if _watch_writes is not None:
+            writes = _watch_writes(root)
     inventory = _snapshot_inventory(root)
     if inventory is None:
         return None
@@ -217,7 +224,7 @@ def _build_project_source_snapshot(root: Path):
     stamps = tuple(
         (str(root / relative), stamp) for relative, stamp in (*directories, *files)
     )
-    result = _Snapshot(root, trees, complete, stamps, unchanged)
+    result = _Snapshot(root, trees, complete, stamps, files, names, writes)
     if result.is_current():
         return result
     return None
@@ -226,12 +233,24 @@ def _build_project_source_snapshot(root: Path):
 def _can_reuse(snapshot):
     if not isinstance(snapshot, _Snapshot):
         return False
-    # Without a working notification handle, validate the bytes again.
-    if _watch_directory is not None and (
-        snapshot.unchanged is None or not snapshot.unchanged()
+    if _watch_names is not None and (
+        snapshot.names_unchanged is None or not snapshot.names_unchanged()
     ):
         return False
-    return snapshot.is_current()
+    if not snapshot.is_current():
+        return False
+    if _watch_writes is None or (
+        snapshot.writes_unchanged is not None and snapshot.writes_unchanged()
+    ):
+        return True
+    # A last-write notification can arrive after we read the new bytes.
+    # Recheck the known files without rediscovering an unchanged directory tree.
+    if not snapshot.complete:
+        return False
+    trees, complete = _parse_snapshot(
+        str(snapshot.root), snapshot.files, (_MAX_FILE_BYTES, _MAX_NODES)
+    )
+    return complete and trees is snapshot.trees
 
 
 def project_source_snapshot(project_root):
