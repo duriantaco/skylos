@@ -22,6 +22,7 @@ from skylos.core.safe_cache_io import read_text_no_symlink
 from skylos.deadcode._registration_common import (
     _FUNCTION_NODES,
     _import_aliases,
+    _iter_all_statements,
     _own_body_nodes,
     _resolved,
 )
@@ -34,7 +35,7 @@ from skylos.deadcode._registration_external import (
     _Scope,
     _State,
 )
-from skylos.deadcode.python_ast import ParsedPythonFile
+from skylos.deadcode.python_ast import ParsedPythonFile, parsed_source
 
 _MAX_DEPTH = 6
 _CLASS_SHAPING_LIBRARIES = _WRAPPER_LIBRARIES | frozenset(
@@ -313,31 +314,43 @@ def find_kept_classes(
 ) -> list[Any]:
     if not module_names:
         return []
-    classes = _classes_by_line(definitions)
-    scopes, state = _scopes(parsed_files, module_names, root)
-    decorators = _Decorators(scopes, state)
-    kept = []
+    resolved: dict[str, str] = {}
+    classes = _classes_by_line(definitions, resolved)
+    if not classes:
+        return []
+    scopes, state = _scopes(parsed_files, module_names, root, resolved)
+    decorated_classes: list[tuple[_Scope, ast.ClassDef, Any]] = []
     for scope in scopes:
-        for node in ast.walk(scope.parsed.tree):
+        source = parsed_source(scope.parsed)
+        if source is not None and ("@" not in source or "class " not in source):
+            continue
+        for node in _iter_all_statements(scope.parsed.tree):
             if not isinstance(node, ast.ClassDef) or not node.decorator_list:
                 continue
             definition = classes.get((scope.file_key, node.lineno))
-            if definition is not None and any(
-                decorators.may_keep(decorator, scope)
-                for decorator in node.decorator_list
-            ):
-                kept.append(definition)
-    return kept
+            if definition is not None:
+                decorated_classes.append((scope, node, definition))
+    if not decorated_classes:
+        return []
+    decorators = _Decorators(scopes, state)
+    return [
+        definition
+        for scope, node, definition in decorated_classes
+        if any(
+            decorators.may_keep(decorator, scope) for decorator in node.decorator_list
+        )
+    ]
 
 
-def _classes_by_line(definitions: dict[str, Any]) -> dict[tuple[str, int], Any]:
-    resolved: dict[Path, str] = {}
+def _classes_by_line(
+    definitions: dict[str, Any], resolved: dict[str, str]
+) -> dict[tuple[str, int], Any]:
     found = {}
     for definition in definitions.values():
         if getattr(definition, "type", None) == "class":
-            path = Path(str(getattr(definition, "filename", "")))
+            filename = getattr(definition, "filename", "")
             line = int(getattr(definition, "line", 0) or 0)
-            found[_resolved(path, resolved), line] = definition
+            found[_resolved(filename, resolved), line] = definition
     return found
 
 
@@ -345,10 +358,10 @@ def _scopes(
     parsed_files: Sequence[ParsedPythonFile],
     module_names: dict[str, str],
     root: Path | None,
+    resolved: dict[str, str],
 ) -> tuple[list[_Scope], _State]:
-    resolved: dict[Path, str] = {}
     modules_by_file = {
-        _resolved(Path(path), resolved): name for path, name in module_names.items()
+        _resolved(path, resolved): name for path, name in module_names.items()
     }
     state = _State(project_tops=_project_tops(module_names, root))
     scopes = []

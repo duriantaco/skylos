@@ -6,9 +6,8 @@ claim lexical disambiguation of callbacks with the same name.
 """
 
 from collections import defaultdict
-from pathlib import Path
 
-_SUFFIXES = frozenset({".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"})
+_SUFFIXES = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts")
 
 
 def definition_key(definition, definitions):
@@ -24,12 +23,18 @@ def definition_key(definition, definitions):
 class SameFileDefinitions:
     def __init__(self, definitions):
         groups = defaultdict(list)
+        js_file_cache: dict[object, tuple[bool, str]] = {}
         for definition in definitions.values():
-            if (
-                definition.type != "import"
-                and Path(definition.filename).suffix.lower() in _SUFFIXES
-            ):
-                groups[(str(definition.filename), definition.name)].append(definition)
+            if definition.type == "import":
+                continue
+            raw_file = definition.filename
+            cached = js_file_cache.get(raw_file)
+            if cached is None:
+                file_str = str(raw_file)
+                cached = (file_str.lower().endswith(_SUFFIXES), file_str)
+                js_file_cache[raw_file] = cached
+            if cached[0]:
+                groups[(cached[1], definition.name)].append(definition)
         self.groups = {
             identity: values for identity, values in groups.items() if len(values) > 1
         }

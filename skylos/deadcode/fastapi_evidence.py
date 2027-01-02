@@ -108,7 +108,7 @@ def reconcile_fastapi_evidence(
     )
 
     python_files = [
-        Path(file) for file in files if Path(file).suffix in {".py", ".pyi"}
+        Path(file) for file in files if str(file).endswith((".py", ".pyi"))
     ]
     parsed = parse_python_files(python_files)
     report = collect_fastapi_liveness(

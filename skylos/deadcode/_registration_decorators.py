@@ -11,6 +11,7 @@ from skylos.deadcode._registration_common import (
     _resolved,
     _first_param,
     _iter_all_statements,
+    _iter_own_statements,
     _own_body_nodes,
     _import_aliases,
     _decorator_reference,
@@ -102,17 +103,18 @@ def _tagging_keys(
     keys = _tag_keys_on_param(node, constants)
     if keys:
         return keys
-    nested = {}
-    for stmt in _own_body_nodes(node):
+    nested: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    returned_names: list[str] = []
+    for stmt in _iter_own_statements(node.body):
         if isinstance(stmt, _FUNCTION_NODES):
             nested[stmt.name] = stmt
-    for stmt in _own_body_nodes(node):
-        if (
-            isinstance(stmt, ast.Return)
-            and isinstance(stmt.value, ast.Name)
-            and stmt.value.id in nested
-        ):
-            keys |= _tagging_keys(nested[stmt.value.id], constants)
+        elif isinstance(stmt, ast.Return) and isinstance(stmt.value, ast.Name):
+            returned_names.append(stmt.value.id)
+    if not nested or not returned_names:
+        return keys
+    for name in returned_names:
+        if name in nested:
+            keys |= _tagging_keys(nested[name], constants)
     return keys
 
 
@@ -231,10 +233,10 @@ def find_registered_decorator_targets(
     parsed_files: Sequence[ParsedPythonFile],
     module_names: dict[str, str] | None = None,
 ) -> list[Any]:
-    resolved_files: dict[Path, str] = {}
+    resolved_files: dict[str, str] = {}
     modules_by_file = {}
     for path, name in (module_names or {}).items():
-        modules_by_file[_resolved(Path(path), resolved_files)] = name
+        modules_by_file[_resolved(path, resolved_files)] = name
 
     decorated_files: list[
         tuple[ParsedPythonFile, str, str, dict[str, str], dict[str, str], list[ast.AST]]

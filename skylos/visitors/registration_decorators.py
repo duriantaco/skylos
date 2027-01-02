@@ -143,7 +143,7 @@ def _is_registration_decorator(
     if not returned_inner_names:
         return False
 
-    for stmt in _iter_function_body_nodes(node):
+    for stmt in _iter_own_statements(node.body):
         if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         if stmt.name not in returned_inner_names:
@@ -176,6 +176,10 @@ _LEAF_AST_TYPES = (
     ast.Pass,
     ast.Break,
     ast.Continue,
+    ast.operator,
+    ast.unaryop,
+    ast.cmpop,
+    ast.boolop,
 )
 
 
@@ -215,18 +219,14 @@ def _function_returns_name(
 def _returned_local_function_names(
     node: ast.FunctionDef | ast.AsyncFunctionDef,
 ) -> set[str]:
-    local_functions = {
-        stmt.name
-        for stmt in _iter_function_body_nodes(node)
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
-    returned = set()
-    for stmt in _iter_function_body_nodes(node):
-        if not isinstance(stmt, ast.Return):
-            continue
-        if isinstance(stmt.value, ast.Name) and stmt.value.id in local_functions:
-            returned.add(stmt.value.id)
-    return returned
+    local_functions: set[str] = set()
+    returned_names: set[str] = set()
+    for stmt in _iter_own_statements(node.body):
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            local_functions.add(stmt.name)
+        elif isinstance(stmt, ast.Return) and isinstance(stmt.value, ast.Name):
+            returned_names.add(stmt.value.id)
+    return local_functions & returned_names
 
 
 def _function_registers_name(
@@ -240,8 +240,25 @@ def _function_registers_name(
     return False
 
 
+def _push_non_leaf_reversed(node: ast.AST, stack: list[ast.AST]) -> None:
+    children: list[ast.AST] = []
+    for field_name in node._fields:
+        value = getattr(node, field_name, None)
+        if isinstance(value, list):
+            children.extend(
+                item
+                for item in value
+                if isinstance(item, ast.AST) and not isinstance(item, _LEAF_AST_TYPES)
+            )
+        elif isinstance(value, ast.AST) and not isinstance(value, _LEAF_AST_TYPES):
+            children.append(value)
+    if children:
+        children.reverse()
+        stack.extend(children)
+
+
 def _iter_function_body_nodes(node: ast.FunctionDef | ast.AsyncFunctionDef):
-    stack = list(reversed(node.body))
+    stack: list[ast.AST] = list(reversed(node.body))
     while stack:
         current = stack.pop()
         yield current
@@ -250,10 +267,7 @@ def _iter_function_body_nodes(node: ast.FunctionDef | ast.AsyncFunctionDef):
             (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, *_LEAF_AST_TYPES),
         ):
             continue
-        children = list(ast.iter_child_nodes(current))
-        if children:
-            children.reverse()
-            stack.extend(children)
+        _push_non_leaf_reversed(current, stack)
 
 
 def _is_registration_assignment(node: ast.AST, name: str) -> bool:

@@ -18,6 +18,8 @@ from typing import Any
 
 from skylos.analysis.ast_cache import load_python_module
 from skylos.constants import DEFAULT_EXCLUDE_FOLDERS
+from skylos.deadcode._reachability_bindings import _LEAF_AST_TYPES, _push_non_leaf_children
+from skylos.deadcode._registration_common import _iter_all_statements
 from skylos.deadcode._reachability_doors import (
     _is_main_guard,
     _is_module_table,
@@ -27,6 +29,8 @@ from skylos.deadcode._reachability_doors import (
 )
 
 _WORD = re.compile(r"[^\W\d]\w*")
+# Constants can carry runtime names, including doctest calls and "__main__".
+_IGNORED_LEAVES = tuple(kind for kind in _LEAF_AST_TYPES if kind is not ast.Constant)
 _PYTHON_SUFFIXES = (".py", ".pyw", ".pyi")
 _SETTINGS_SUFFIXES = frozenset(
     {
@@ -86,7 +90,8 @@ class RunTimeNames:
             path = Path(file)
             if path.suffix in _PYTHON_SUFFIXES:
                 self._read_file(path)
-        self._read_settings(root)
+        if not self._any_module:
+            self._read_settings(root)
         self._propagate_import_effects()
 
     def _propagate_import_effects(self) -> None:
@@ -174,7 +179,7 @@ class RunTimeNames:
                     self._read_constant(node.left, node)
                     continue
             self._read(node, parent, path, imported)
-            pending.extend((child, node) for child in ast.iter_child_nodes(node))
+            _push_parented_children(node, pending)
         if path in self._open_files:
             self._modules_passed_on.update(*imported.values())
 
@@ -214,15 +219,22 @@ class RunTimeNames:
             self._collected_classes.add(node.name)
 
     def _read_constant(self, node: ast.Constant, parent: ast.AST | None) -> None:
+        if self._any_module:
+            return
         text = node.value
         if isinstance(text, bytes):
             text = text.decode("latin-1")
         if not isinstance(text, str):
             return
-        if isinstance(parent, ast.Expr) and ">>>" not in text:
-            self._mentions.update(_WORD.findall(text))
+        target = (
+            self._mentions
+            if isinstance(parent, ast.Expr) and ">>>" not in text
+            else self._said
+        )
+        if text.isascii() and text.isidentifier():
+            target.add(text)
             return
-        self._said.update(_WORD.findall(text))
+        target.update(_WORD.findall(text))
 
     def _read_module_use(
         self,
@@ -293,6 +305,24 @@ def _is_settings_file(path: Path) -> bool:
     return named
 
 
+def _push_parented_children(
+    node: ast.AST, pending: list[tuple[ast.AST, ast.AST | None]]
+) -> None:
+    if isinstance(node, (ast.Name, ast.Constant)):
+        return
+    for field_name in node._fields:
+        value = getattr(node, field_name, None)
+        if isinstance(value, list):
+            pending.extend(
+                (item, node)
+                for item in value
+                if isinstance(item, ast.AST) and not isinstance(item, _IGNORED_LEAVES)
+            )
+            continue
+        if isinstance(value, ast.AST) and not isinstance(value, _IGNORED_LEAVES):
+            pending.append((value, node))
+
+
 def _import_time_nodes(tree: ast.Module) -> Iterable[ast.AST]:
     """Class bodies, decorators and defaults run before a function is called."""
     pending: list[ast.AST] = list(tree.body)
@@ -307,7 +337,7 @@ def _import_time_nodes(tree: ast.Module) -> Iterable[ast.AST]:
                 if node.returns is not None:
                     pending.append(node.returns)
         else:
-            pending.extend(ast.iter_child_nodes(node))
+            _push_non_leaf_children(node, pending)
 
 
 def _works_on_import(node: ast.AST) -> bool:
@@ -329,7 +359,7 @@ def _works_on_import(node: ast.AST) -> bool:
 
 def _imported_modules(tree: ast.Module) -> dict[str, set[str]]:
     imported: dict[str, set[str]] = defaultdict(set)
-    for node in ast.walk(tree):
+    for node in _iter_all_statements(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             for alias in node.names:
                 bound = alias.asname or alias.name.partition(".")[0]

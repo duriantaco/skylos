@@ -19,6 +19,7 @@ from skylos.deadcode._reachability_bindings import (
     FunctionNode,
     ModuleInfo,
     ScopeBindings,
+    _push_non_leaf_children,
     argument_nodes,
     bound_names,
     default_expressions,
@@ -269,33 +270,35 @@ def _is_standalone_docstring(node: ast.stmt) -> bool:
     )
 
 
-def _module_reads_docstrings(tree: ast.Module) -> bool:
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and node.id in _DOCSTRING_READERS:
-            return True
-        if isinstance(node, ast.Attribute) and node.attr in _DOCSTRING_READERS:
-            return True
-        if isinstance(node, ast.alias) and node.name in _DOCSTRING_READERS:
-            return True
-    return False
+def _module_flag_token(node: ast.AST) -> tuple[str | None, bool]:
+    if isinstance(node, ast.Name):
+        return node.id, isinstance(node.ctx, ast.Load)
+    if isinstance(node, ast.Attribute):
+        return node.attr, True
+    if isinstance(node, ast.alias):
+        return node.name, True
+    return None, False
 
 
-def _module_has_dynamic_lookup(tree: ast.Module) -> bool:
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Name)
-            and isinstance(node.ctx, ast.Load)
-            and node.id in _DYNAMIC_CLASS_STRING_LOOKUPS
-        ):
-            return True
-        if (
-            isinstance(node, ast.Attribute)
-            and node.attr in _DYNAMIC_CLASS_STRING_LOOKUPS
-        ):
-            return True
-        if isinstance(node, ast.alias) and node.name in _DYNAMIC_CLASS_STRING_LOOKUPS:
-            return True
-    return False
+def _scan_module_flags(tree: ast.Module) -> tuple[bool, bool]:
+    reads_docstrings = False
+    has_dynamic_lookup = False
+    stack: list[ast.AST] = [tree]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.Constant):
+            continue
+        token, checks_dynamic = _module_flag_token(node)
+        if token is not None:
+            reads_docstrings = reads_docstrings or token in _DOCSTRING_READERS
+            has_dynamic_lookup = has_dynamic_lookup or (
+                checks_dynamic and token in _DYNAMIC_CLASS_STRING_LOOKUPS
+            )
+            if reads_docstrings and has_dynamic_lookup:
+                return True, True
+        if not isinstance(node, (ast.Name, ast.alias)):
+            _push_non_leaf_children(node, stack)
+    return reads_docstrings, has_dynamic_lookup
 
 
 def _decorator_leaf(decorator: ast.expr) -> str | None:
@@ -372,8 +375,9 @@ class SourceVisitor(ast.NodeVisitor):
         self._has_classes = bool(index.classes)
         self.attribute_names = self._attribute_assignments(module.tree.body, {})
         self._external_containers: set[ast.AST] = set()
-        self._reads_docstrings = _module_reads_docstrings(module.tree)
-        self._has_dynamic_lookup = _module_has_dynamic_lookup(module.tree)
+        self._reads_docstrings, self._has_dynamic_lookup = _scan_module_flags(
+            module.tree
+        )
         self._enclosing_class_key: str | None = None
         self._monkeypatch_names: set[str] = self._collect_monkeypatch_names(
             module.tree.body, set()
@@ -487,7 +491,7 @@ class SourceVisitor(ast.NodeVisitor):
                 if part.keywords:
                     pending.extend(kw.value for kw in part.keywords)
             elif part_type is not ast.Attribute and part_type is not ast.Name:
-                pending.extend(ast.iter_child_nodes(part))
+                _push_non_leaf_children(part, pending)
 
     def _binding_is_ambiguous(self, name: str) -> bool:
         return self.index.resolve_name(name, self.module, self.local) is None

@@ -295,6 +295,14 @@ def apply_external_protocol_liveness(definitions, project_root, files, report) -
             dynamic_calls.add((id(target), id(caller)))
     if not callbacks:
         return set()
+    seen_callbacks: set[tuple[int, int]] = set()
+    unique_callbacks = []
+    for target, caller in callbacks:
+        pair = (id(target), id(caller))
+        if pair not in seen_callbacks:
+            seen_callbacks.add(pair)
+            unique_callbacks.append((target, caller))
+    callbacks = unique_callbacks
     nodes = {
         id(defn): defn
         for defn in definitions.values()
@@ -418,6 +426,9 @@ def apply_external_protocol_liveness(definitions, project_root, files, report) -
         for target in new_plugins:
             _mark(target, "literal_plugin_registry", report)
     mark_hook_bindings(definitions, hooks, reached, survivors)
+    rescued_external = {
+        item.name for item in report.rescued if item.reason == "external_protocol"
+    }
     for target, caller in callbacks:
         if id(target) in reached and (
             caller is None or id(caller) in survivors or id(caller) in reached
@@ -425,10 +436,8 @@ def apply_external_protocol_liveness(definitions, project_root, files, report) -
             if (id(target), id(caller)) in dynamic_calls:
                 target.heuristic_refs["dynamic_pattern"] = 1.0
             target.heuristic_refs["dead_code_liveness:external_protocol"] = 1.0
-            if not any(
-                item.name == target.name and item.reason == "external_protocol"
-                for item in report.rescued
-            ):
+            if target.name not in rescued_external:
+                rescued_external.add(target.name)
                 report.rescued.append(
                     LivenessRescue(
                         target.name,

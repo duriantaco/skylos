@@ -531,7 +531,7 @@ def _may_contain_browser_html(text: str) -> bool:
 
 
 def _html_templates_by_scope(tree: ast.Module) -> dict[int, list[str]]:
-    """Keep decoded markup and dynamic templates whose contents are unknown."""
+    """Keep decoded markup and templates with unknown computed parts."""
     scopes: list[ast.AST] = [tree]
     for stmt in tree.body:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -560,6 +560,9 @@ def _python_string_browser_names(
         source = _read_text(root, file_path, source_cache)
         if not source or ("'" not in source and '"' not in source):
             continue
+        # Escapes can encode markup. Interpolation and addition can supply it.
+        if not any(marker in source for marker in ("<", "\\", "{", "+")):
+            continue
         cached_source, tree = load_python_module(file_path, MODE_STRICT)
         if cached_source != source or tree is None:
             try:
@@ -574,13 +577,8 @@ def _python_string_browser_names(
         )
 
         proof = _PythonReferenceProof(tree, root, file_path)
-        seen_scopes: set[int] = set()
         for scope, _bindings in proof.contexts():
-            scope_id = id(scope)
-            if scope_id in seen_scopes:
-                continue
-            seen_scopes.add(scope_id)
-            for template in templates_by_scope.get(scope_id, ()):
+            for template in templates_by_scope.pop(id(scope), ()):
                 parser = _PythonBrowserCode()
                 try:
                     parser.feed(template)
@@ -589,6 +587,8 @@ def _python_string_browser_names(
                     continue
                 for code in parser.code:
                     _template_browser_names(code, names, patterns, allow_bare=False)
+            if not templates_by_scope:
+                break
     return names, patterns
 
 
@@ -600,6 +600,9 @@ def _is_string_template_node(node: ast.AST) -> bool:
     return isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add)
 
 
+_TEMPLATE_WALK_TYPES = (ast.Expr, ast.Constant, ast.JoinedStr, ast.BinOp)
+
+
 def _python_string_templates(tree: ast.AST):
     """Each string a Python expression builds, computed parts as placeholders.
 
@@ -609,7 +612,7 @@ def _python_string_templates(tree: ast.AST):
 
     candidates: list[ast.AST] = []
     skipped: set[int] = set()
-    for node in _scope_nodes(tree):
+    for node in _scope_nodes(tree, only=_TEMPLATE_WALK_TYPES):
         if isinstance(node, ast.Expr):
             if (
                 _is_string_template_node(node.value)

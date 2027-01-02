@@ -22,6 +22,7 @@ from skylos.deadcode._registration_common import (
     _first_param,
     _import_aliases,
     _iter_all_statements,
+    _iter_own_statements,
     _own_body_nodes,
     _resolved,
 )
@@ -420,7 +421,7 @@ def _carrier_names_and_decorators(
 ) -> tuple[set[str], list[tuple[ast.AST, bool]]]:
     carriers = {param}
     candidates: list[tuple[ast.AST, bool]] = []
-    for stmt in _own_body_nodes(node):
+    for stmt in _iter_own_statements(node.body):
         if isinstance(stmt, _FUNCTION_NODES) and _mentions(stmt, {param}):
             carriers.add(stmt.name)
             candidates.extend((decorator, False) for decorator in stmt.decorator_list)
@@ -450,7 +451,7 @@ def _forwarding_candidates(
     candidates = _registration_candidates(node)
     returned = _returned_local_function_names(node)
     if returned:
-        for stmt in _own_body_nodes(node):
+        for stmt in _iter_own_statements(node.body):
             if isinstance(stmt, _FUNCTION_NODES) and stmt.name in returned:
                 candidates.extend(_registration_candidates(stmt))
     return candidates
@@ -516,8 +517,10 @@ def find_external_decorator_targets(
             scope.parsed.tree, lambda node, scope=scope: _value_origin(node, scope, state)
         )
         owners_by_file[scope.file_key] = owners
-        for name in scope.local_names:
-            if sources := owners.sources(name, scope.parsed.tree):
+        for name in owners.module_bound_names():
+            if name in scope.local_names and (
+                sources := owners.sources(name, scope.parsed.tree)
+            ):
                 state.objects[f"{scope.module}.{name}"] = sources
 
     for scope in scopes:

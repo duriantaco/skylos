@@ -44,6 +44,17 @@ def _iter_all_statements(tree: ast.AST):
             stack.extend(reversed(block))
 
 
+def _iter_own_statements(body: list[ast.stmt]):
+    stack: list[ast.stmt] = list(reversed(body))
+    while stack:
+        stmt = stack.pop()
+        yield stmt
+        if isinstance(stmt, (*_FUNCTION_NODES, ast.ClassDef)):
+            continue
+        for block in _child_stmt_blocks(stmt):
+            stack.extend(reversed(block))
+
+
 def _first_param(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str | None:
     params = [*node.args.posonlyargs, *node.args.args]
     if params:
