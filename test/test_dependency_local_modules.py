@@ -67,6 +67,41 @@ def test_root_namespace_package_is_local_not_a_distribution(monkeypatch, tmp_pat
     assert _rules(findings) == [(dep.RULE_ID_UNDECLARED, "faiss")]
 
 
+def test_dotted_local_namespace_outside_file_list_requires_each_module(
+    monkeypatch, tmp_path
+):
+    _stub(monkeypatch)
+    requests = []
+
+    def unavailable(name, cache):
+        requests.append(name)
+        return "unknown"
+
+    monkeypatch.setattr(dep, "_check_pypi_status", unavailable)
+    repo = tmp_path / "repo"
+    _write(repo / "tools" / "plugins" / "__init__.py", "")
+    _write(repo / "tools" / "plugins" / "export.py", "VALUE = 1\n")
+    target = _write(repo / "tests" / "run.py", "from tools.plugins import export\n")
+    result = dep.scan_python_dependency_hallucinations(repo, [target])
+    assert requests == []
+    assert result.registry_unreachable is False
+
+    _write(target, "from tools.plugins import export, absent\n")
+    result = dep.scan_python_dependency_hallucinations(repo, [target])
+    assert requests == ["tools"]
+    assert result.registry_unverified == ("tools",)
+
+
+def test_dotted_local_namespace_cannot_cross_a_plain_module(monkeypatch, tmp_path):
+    _stub(monkeypatch, statuses={"plugins": "unknown"})
+    repo = tmp_path / "repo"
+    _write(repo / "plugins" / "nested.py", "")
+    _write(repo / "plugins" / "nested" / "report.py", "")
+    target = _write(repo / "test.py", "import plugins.nested.report\n")
+    result = dep.scan_python_dependency_hallucinations(repo, [target])
+    assert result.registry_unverified == ("plugins",)
+
+
 def test_requirements_variant_files_declare_dependencies(monkeypatch, tmp_path):
     _stub(monkeypatch, installed={"mlx": {"mlx"}, "mlx_lm": {"mlx-lm"}})
     repo = tmp_path / "repo"

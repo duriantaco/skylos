@@ -835,6 +835,45 @@ def _context_has_local_python_file(ctx, relative_path):
     return relative_path in ctx["known_python_files"]
 
 
+def _local_dotted_module(ctx, dotted):
+    if len(dotted) > MAX_DEPENDENCY_SCOPE_PATH_CHARS:
+        return False
+    parts = dotted.split(".")
+    if not 2 <= len(parts) <= MAX_DEPENDENCY_SCOPE_COMPONENTS:
+        return False
+    if not all(part.isidentifier() for part in parts):
+        return False
+    module = Path(*parts)
+    if not (
+        _context_has_local_python_file(ctx, module.with_suffix(".py"))
+        or _context_has_local_python_file(ctx, module / "__init__.py")
+    ):
+        return False
+    # A plain module takes precedence over a namespace directory, so a
+    # matching leaf underneath it cannot satisfy a dotted import.
+    for parent in module.parents:
+        if (
+            parent.parts
+            and _context_has_local_python_file(ctx, parent.with_suffix(".py"))
+            and not _context_has_local_python_file(ctx, parent / "__init__.py")
+        ):
+            return False
+    return True
+
+
+def _local_namespace_import(ctx, mod, required_paths, from_imports):
+    """Prove each imported module when a namespace is outside the file list."""
+    if not required_paths or mod in ctx["installed_mapping"]:
+        return False
+    paths = set(required_paths)
+    for base, names in from_imports:
+        paths.update(f"{base}.{name}" for name in names)
+    return all(
+        path.startswith(mod + ".") and _local_dotted_module(ctx, path)
+        for path in paths
+    )
+
+
 def _configured_python_path(candidate):
     if not isinstance(candidate, str) or candidate != candidate.strip():
         return None
@@ -3226,6 +3265,7 @@ def _build_dependency_context(repo_root, py_files=None):
         "registry_unreachable": False,
         "registry_failures": 0,
         "registry_deadline": None,
+        "registry_lookup_seconds": 0.0,
         "registry_unverified": set(),
         "environment_providers": None,
         "environment_inventories": {},
@@ -3242,13 +3282,19 @@ def _budgeted_pypi_status(name, ctx):
     cache = ctx["pypi_cache"]
     if normalized in cache:
         return cache[normalized]
+    # File analysis can run for minutes between lookups. Charge only the
+    # registry calls to their budget and still honor an explicit deadline.
+    started = time.monotonic()
+    elapsed = ctx.get("registry_lookup_seconds", 0.0)
     deadline = ctx.get("registry_deadline")
-    if deadline is None:
-        deadline = time.monotonic() + 30.0
-        ctx["registry_deadline"] = deadline
-    if ctx.get("registry_failures", 0) >= 3 or time.monotonic() >= deadline:
+    if (
+        ctx.get("registry_failures", 0) >= 3
+        or elapsed >= 30.0
+        or (deadline is not None and started >= deadline)
+    ):
         return "unknown"
     status = _check_pypi_status(name, cache)
+    ctx["registry_lookup_seconds"] = elapsed + (time.monotonic() - started)
     if status == "unknown":
         ctx["registry_failures"] = ctx.get("registry_failures", 0) + 1
     else:
@@ -4608,6 +4654,8 @@ def _classify_import(
         direct_script=direct_script,
         local_fallbacks=local_fallbacks,
         submodules=submodules,
+        required_paths=required_paths,
+        from_imports=from_imports,
         root_only=root_only,
         external_ros_import=ros_runtime_paths.issuperset(required_paths or (mod,)),
         optional_imports=optional_imports,
@@ -4705,6 +4753,8 @@ def _classify_import_names(
     direct_script,
     local_fallbacks,
     submodules,
+    required_paths,
+    from_imports,
     root_only,
     external_ros_import,
     optional_imports=frozenset(),
@@ -4736,6 +4786,7 @@ def _classify_import_names(
         or _is_file_local_import(mod, ctx, importer, direct_script=direct_script)
         or _is_nested_project_import(mod, ctx, importer)
         or mod in local_fallbacks
+        or _local_namespace_import(ctx, mod, required_paths, from_imports)
     ):
         return None
 

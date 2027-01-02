@@ -40,6 +40,50 @@ def _not_found(url):
     return urllib.error.HTTPError(url, 404, "not found", {}, None)
 
 
+def test_unsupported_manifests_do_not_stop_public_lookups(tmp_path, monkeypatch):
+    (tmp_path / "Cargo.toml").write_text(
+        '[dependencies]\nserde = "1"\nregex = "1"\nlog = "0.4"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "Dockerfile").write_text(
+        "RUN npm install react@999999.0.0\n", encoding="utf-8"
+    )
+    requested = []
+
+    def registry_status(url, *, user_agent):
+        requested.append(url)
+        return {NPM_VERSION_URL: 404, NPM_PACKAGE_URL: 200}[url]
+
+    monkeypatch.setattr(manifest_rule, "_registry_http_status", registry_status)
+    result = scan_manifest_dependency_hallucinations(tmp_path)
+    assert requested == [NPM_VERSION_URL, NPM_PACKAGE_URL]
+    assert result.registry_unreachable is False
+    assert [row["rule_id"] for row in result] == [RULE_ID_VERSION_HALLUCINATION]
+
+
+def test_registry_failure_limit_does_not_block_another_registry(tmp_path, monkeypatch):
+    packages = {f"pkg-{n}": "1.0.0" for n in range(4)}
+    (tmp_path / "package.json").write_text(
+        json.dumps({"dependencies": packages}), encoding="utf-8"
+    )
+    (tmp_path / "Dockerfile").write_text(
+        "RUN pip install requests==2.32.0\n", encoding="utf-8"
+    )
+    requested = []
+
+    def registry_status(url, *, user_agent):
+        requested.append(url)
+        return None if url.startswith("https://registry.npmjs.org/") else 200
+
+    monkeypatch.setattr(manifest_rule, "_registry_http_status", registry_status)
+    result = scan_manifest_dependency_hallucinations(tmp_path)
+    assert len(requested) == 4
+    assert requested[-1] == "https://pypi.org/pypi/requests/2.32.0/json"
+    assert result.registry_unreachable is True
+    assert result.registries_unreachable == ("npm",)
+    assert {row["name"] for row in result.unverified_dependencies} == set(packages)
+
+
 def test_large_npm_response_flags_missing_version_and_caches(tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     repo.mkdir()
