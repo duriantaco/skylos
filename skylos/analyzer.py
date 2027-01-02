@@ -2202,19 +2202,49 @@ def _script_sibling_ref(ref: str, ref_file, module_names) -> str:
     importable by its own name even when that folder is a package too.
     """
     module = (module_names or {}).get(ref_file)
-    if not module or Path(str(ref_file)).name == "__init__.py":
+    if not module or os.path.basename(str(ref_file)) == "__init__.py":
         return ""
     package = module.rpartition(".")[0]
     return f"{package}.{ref}" if package else ""
 
 
+def _build_reexport_script_prefixes(
+    module_names: dict | None, bindings: dict
+) -> dict[object, str]:
+    if not module_names or not bindings:
+        return {}
+    binding_prefixes: set[str] = set()
+    for key in bindings:
+        dot = key.find(".")
+        while dot > 0:
+            binding_prefixes.add(key[:dot])
+            dot = key.find(".", dot + 1)
+    prefixes: dict[object, str] = {}
+    for file_key, module in module_names.items():
+        if not module or os.path.basename(str(file_key)) == "__init__.py":
+            continue
+        package = module.rpartition(".")[0]
+        if package and package in binding_prefixes:
+            prefixes[file_key] = f"{package}."
+    return prefixes
+
+
 def _resolve_reexported_import_bindings(
-    ref: str, ref_file, bindings: dict, aliases: dict, module_names=None
+    ref: str,
+    ref_file,
+    bindings: dict,
+    aliases: dict,
+    module_names=None,
+    script_prefixes: dict | None = None,
 ) -> list:
-    if ref in bindings:
-        return bindings[ref]
+    direct = bindings.get(ref)
+    if direct is not None:
+        return direct
     candidates = aliases.get(ref)
     if not candidates:
+        if script_prefixes is not None:
+            prefix = script_prefixes.get(ref_file)
+            return bindings.get(f"{prefix}{ref}", []) if prefix else []
         return bindings.get(_script_sibling_ref(ref, ref_file, module_names), [])
     importer = Path(str(ref_file))
     roots = [root for root in candidates if importer.is_relative_to(root)]
@@ -5972,21 +6002,27 @@ class Skylos:
         for definition in php_definitions:
             if definition.type in {"function", "class"}:
                 php_spelled_targets[definition.name.casefold()].append(definition)
+        ruby_defs = [
+            definition
+            for definition in self.defs.values()
+            if _source_family(definition.filename) == "ruby"
+        ]
         ruby_inheritance = RubyInheritance(
-            [
-                definition
-                for definition in self.defs.values()
-                if _source_family(definition.filename) == "ruby"
-            ],
-            [ref for ref, ref_file in self.refs if _source_family(ref_file) == "ruby"],
+            ruby_defs,
+            [ref for ref, ref_file in self.refs if _source_family(ref_file) == "ruby"]
+            if ruby_defs
+            else [],
         )
+        java_defs = [
+            definition
+            for definition in self.defs.values()
+            if _source_family(definition.filename) == "jvm"
+        ]
         java_methods = JavaMethods(
-            [
-                definition
-                for definition in self.defs.values()
-                if _source_family(definition.filename) == "jvm"
-            ],
-            [ref for ref, _file in self.refs if ref.startswith(JAVA_CALL_PREFIX)],
+            java_defs,
+            [ref for ref, _file in self.refs if ref.startswith(JAVA_CALL_PREFIX)]
+            if java_defs
+            else [],
             same_name_groups,
         )
         for definition in php_inheritance.supplied_elsewhere(laravel_decides):
@@ -5999,6 +6035,10 @@ class Skylos:
         dart_bound_files = getattr(self, "_dart_bound_files", ())
         ref_file_str_cache: dict[object, str] = {}
         ref_file_family_cache: dict[object, str | None] = {}
+        module_names_by_file = getattr(self, "_module_names_by_file", None)
+        reexport_script_prefixes = _build_reexport_script_prefixes(
+            module_names_by_file, reexported_import_bindings
+        )
 
         for ref, ref_file in counted_items(
             self.refs,
@@ -6183,17 +6223,19 @@ class Skylos:
                     ref_file,
                     reexported_import_bindings,
                     reexported_import_aliases,
-                    getattr(self, "_module_names_by_file", None),
+                    module_names_by_file,
+                    reexport_script_prefixes,
                 )
-                for binding in matched_reexports:
-                    if str(binding.filename) != str(ref_file):
-                        _credit_ref(binding, ref_file)
-                        original = import_obj_to_original.get(id(binding))
-                        if original and original in self.defs:
-                            _credit_ref(self.defs[original], ref_file)
-                            reexport_credited_originals.add(original)
+                if matched_reexports:
+                    for binding in matched_reexports:
+                        if str(binding.filename) != ref_file_str:
+                            _credit_ref(binding, ref_file)
+                            original = import_obj_to_original.get(id(binding))
+                            if original and original in self.defs:
+                                _credit_ref(self.defs[original], ref_file)
+                                reexport_credited_originals.add(original)
 
-            if str(ref_file).endswith(".java"):
+            if ref_family == "jvm" and ref_file_str.endswith(".java"):
                 # Calls arrive as ``~java.``, so this is a class or a variable.
                 same_name = simple_name_lookup.get(ref)
                 if same_name and all(d.type == "method" for d in same_name):

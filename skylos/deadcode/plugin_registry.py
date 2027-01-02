@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
+from skylos.analysis.ast_cache import run_memo
+from skylos.deadcode._registration_common import _iter_all_statements
 from skylos.deadcode.python_ast import ParsedPythonFile, parsed_source
 
 
@@ -44,27 +46,36 @@ _DefByFileSimple = dict[tuple[str, str], Any]
 _DefByFileLine = dict[tuple[str, int], Any]
 
 
-def _resolved_file(path: Path, cache: dict[Path, str]) -> str:
-    cached = cache.get(path)
+def _resolved_file(path: Path | str, cache: dict[str, str]) -> str:
+    raw = str(path)
+    cached = cache.get(raw)
     if cached is not None:
         return cached
-    resolved = str(path.resolve())
-    cache[path] = resolved
+    resolved = str(Path(raw).resolve())
+    cache[raw] = resolved
     return resolved
 
 
-def find_literal_plugin_registry_targets(
+@dataclass(frozen=True)
+class _PluginStaticIndex:
+    definitions_by_name: _DefByName
+    callable_names: set[str]
+    simple_callable_names: dict[str, list[str]]
+    registries: dict[str, set[str]]
+    function_uses: dict[str, set[str]]
+
+
+def _build_plugin_static_index(
     definitions: dict[str, Any],
-    parsed_files: Sequence[ParsedPythonFile],
-) -> list[Any]:
-    parsed_list = list(parsed_files)
+    parsed_list: list[ParsedPythonFile],
+) -> _PluginStaticIndex | None:
     if not any(
         source is None or ("importlib" in source and "getattr" in source)
         for parsed in parsed_list
         for source in (parsed_source(parsed),)
     ):
-        return []
-    resolved_files: dict[Path, str] = {}
+        return None
+    resolved_files: dict[str, str] = {}
     definitions_by_name = _definitions_by_name(definitions)
     definitions_by_file_simple = _definitions_by_file_simple(
         definitions, resolved_files
@@ -78,45 +89,87 @@ def find_literal_plugin_registry_targets(
         resolved_files,
     )
     if not registries:
-        return []
-
-    reachable_functions = _reachable_live_functions(definitions)
-    if not reachable_functions:
-        return []
-
-    live_registries = _collect_live_plugin_registry_uses(
+        return None
+    function_uses = _collect_plugin_registry_uses_by_function(
         parsed_list,
         definitions_by_file_simple,
         definitions_by_file_line,
         set(registries),
-        reachable_functions,
         resolved_files,
     )
-    if not live_registries:
-        return []
+    if not function_uses:
+        return None
+    callable_names = _callable_definition_names(definitions_by_name)
+    simple_callable_names = _callable_names_by_simple_name(callable_names)
+    return _PluginStaticIndex(
+        definitions_by_name=definitions_by_name,
+        callable_names=callable_names,
+        simple_callable_names=simple_callable_names,
+        registries=registries,
+        function_uses=function_uses,
+    )
 
+
+def _resolve_live_plugin_targets(
+    index: _PluginStaticIndex, live_registries: set[str]
+) -> list[Any]:
     targets: list[Any] = []
     seen: set[str] = set()
     for registry_qname in sorted(live_registries):
-        for target_qname in sorted(registries.get(registry_qname, ())):
-            target = definitions_by_name.get(target_qname)
-            if target is None:
-                continue
-            if getattr(target, "type", None) not in {"class", "function", "method"}:
+        for target_qname in sorted(index.registries.get(registry_qname, ())):
+            target = index.definitions_by_name.get(target_qname)
+            if target is None or getattr(target, "type", None) not in {
+                "class",
+                "function",
+                "method",
+            }:
                 continue
             target_name = str(getattr(target, "name", ""))
-            if target_name in seen:
-                continue
-            seen.add(target_name)
-            targets.append(target)
+            if target_name not in seen:
+                seen.add(target_name)
+                targets.append(target)
     return targets
+
+
+def find_literal_plugin_registry_targets(
+    definitions: dict[str, Any],
+    parsed_files: Sequence[ParsedPythonFile],
+) -> list[Any]:
+    parsed_list = list(parsed_files)
+    memo_key = (
+        "plugin_registry_static_index",
+        id(definitions),
+        len(definitions),
+        tuple(id(parsed.tree) for parsed in parsed_list),
+    )
+    index = run_memo(
+        memo_key, lambda: _build_plugin_static_index(definitions, parsed_list)
+    )
+    if index is None:
+        return []
+    roots = _root_callable_names(index.definitions_by_name, index.callable_names)
+    if not roots:
+        return []
+    reachable_functions = _walk_reachable_functions(
+        roots,
+        index.definitions_by_name,
+        index.callable_names,
+        index.simple_callable_names,
+    )
+    live_registries = {
+        registry
+        for func_name, used in index.function_uses.items()
+        if func_name in reachable_functions
+        for registry in used
+    }
+    return _resolve_live_plugin_targets(index, live_registries) if live_registries else []
 
 
 # Definition indexes
 
 
 def _definitions_by_file_simple(
-    definitions: dict[str, Any], resolved_files: dict[Path, str]
+    definitions: dict[str, Any], resolved_files: dict[str, str]
 ) -> _DefByFileSimple:
     lookup: _DefByFileSimple = {}
     for defn in definitions.values():
@@ -124,8 +177,7 @@ def _definitions_by_file_simple(
         if not simple:
             continue
         try:
-            path = Path(getattr(defn, "filename", ""))
-            filename = _resolved_file(path, resolved_files)
+            filename = _resolved_file(getattr(defn, "filename", ""), resolved_files)
         except (OSError, TypeError):
             continue
         key = (filename, simple)
@@ -152,15 +204,14 @@ def _definitions_by_name(definitions: dict[str, Any]) -> _DefByName:
 
 
 def _definitions_by_file_line(
-    definitions: dict[str, Any], resolved_files: dict[Path, str]
+    definitions: dict[str, Any], resolved_files: dict[str, str]
 ) -> _DefByFileLine:
     lookup: _DefByFileLine = {}
     for defn in definitions.values():
         if getattr(defn, "type", None) not in {"function", "method"}:
             continue
         try:
-            path = Path(getattr(defn, "filename", ""))
-            filename = _resolved_file(path, resolved_files)
+            filename = _resolved_file(getattr(defn, "filename", ""), resolved_files)
             line = int(getattr(defn, "line", 0) or 0)
         except (OSError, TypeError, ValueError):
             continue
@@ -176,7 +227,7 @@ def _collect_literal_plugin_registries(
     parsed_files: Sequence[ParsedPythonFile],
     definitions_by_file_simple: _DefByFileSimple,
     definitions_by_name: _DefByName,
-    resolved_files: dict[Path, str],
+    resolved_files: dict[str, str],
 ) -> dict[str, set[str]]:
     registries: dict[str, set[str]] = {}
     for parsed in parsed_files:
@@ -230,21 +281,39 @@ def _module_assignment_names(node: ast.AST) -> list[str]:
     return names
 
 
+def _record_plugin_string(value: Any, strings: set[str]) -> None:
+    if isinstance(value, str) and ("." in value or ":" in value):
+        strings.add(value)
+
+
 def _literal_strings(node: ast.AST) -> set[str]:
     strings: set[str] = set()
-    for child in ast.walk(node):
-        if isinstance(child, ast.Constant) and isinstance(child.value, str):
-            strings.add(child.value)
+    stack: list[ast.AST] = [node]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, ast.Constant):
+            _record_plugin_string(current.value, strings)
+            continue
+        for field_name in current._fields:
+            value = getattr(current, field_name, None)
+            if isinstance(value, ast.Constant):
+                _record_plugin_string(value.value, strings)
+            elif isinstance(value, list):
+                stack.extend(item for item in value if isinstance(item, ast.AST))
+            elif isinstance(value, ast.AST):
+                stack.append(value)
     return strings
 
 
 def _plugin_target_qname(value: str) -> str:
     text = value.strip()
-    match = _PLUGIN_TARGET_RE.match(text)
-    if match:
-        module_name, member_name = match.groups()
-        return f"{module_name}.{member_name}"
-    if _DOTTED_TARGET_RE.match(text):
+    if ":" in text:
+        match = _PLUGIN_TARGET_RE.match(text)
+        if match:
+            module_name, member_name = match.groups()
+            return f"{module_name}.{member_name}"
+        return ""
+    if "." in text and _DOTTED_TARGET_RE.match(text):
         return text
     return ""
 
@@ -252,15 +321,40 @@ def _plugin_target_qname(value: str) -> str:
 # Live registry use detection
 
 
-def _collect_live_plugin_registry_uses(
+def _collect_file_plugin_uses(
+    parsed: ParsedPythonFile,
+    file_key: str,
+    definitions_by_file_simple: _DefByFileSimple,
+    definitions_by_file_line: _DefByFileLine,
+    registry_qnames: set[str],
+    uses_by_function: dict[str, set[str]],
+) -> None:
+    import_ctx = _collect_import_context(parsed.tree)
+    for node in _iter_all_statements(parsed.tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        defn = definitions_by_file_line.get((file_key, node.lineno))
+        if defn is None:
+            continue
+        used = _registries_used_by_importlib_getattr_flow(
+            node,
+            file_key,
+            definitions_by_file_simple,
+            import_ctx,
+            registry_qnames,
+        )
+        if used:
+            uses_by_function.setdefault(str(getattr(defn, "name", "")), set()).update(used)
+
+
+def _collect_plugin_registry_uses_by_function(
     parsed_files: Sequence[ParsedPythonFile],
     definitions_by_file_simple: _DefByFileSimple,
     definitions_by_file_line: _DefByFileLine,
     registry_qnames: set[str],
-    reachable_functions: set[str],
-    resolved_files: dict[Path, str],
-) -> set[str]:
-    live_registries: set[str] = set()
+    resolved_files: dict[str, str],
+) -> dict[str, set[str]]:
+    uses_by_function: dict[str, set[str]] = {}
     for parsed in parsed_files:
         source = parsed_source(parsed)
         if source is not None and ("importlib" not in source or "getattr" not in source):
@@ -269,26 +363,15 @@ def _collect_live_plugin_registry_uses(
             file_key = _resolved_file(parsed.path, resolved_files)
         except OSError:
             continue
-        import_ctx = _collect_import_context(parsed.tree)
-        for node in ast.walk(parsed.tree):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            defn = definitions_by_file_line.get((file_key, node.lineno))
-            if defn is None:
-                continue
-            defn_name = str(getattr(defn, "name", ""))
-            if defn_name not in reachable_functions:
-                continue
-            live_registries.update(
-                _registries_used_by_importlib_getattr_flow(
-                    node,
-                    file_key,
-                    definitions_by_file_simple,
-                    import_ctx,
-                    registry_qnames,
-                )
-            )
-    return live_registries
+        _collect_file_plugin_uses(
+            parsed,
+            file_key,
+            definitions_by_file_simple,
+            definitions_by_file_line,
+            registry_qnames,
+            uses_by_function,
+        )
+    return uses_by_function
 
 
 def _collect_import_context(tree: ast.Module) -> _ImportContext:

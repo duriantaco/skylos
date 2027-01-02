@@ -192,14 +192,26 @@ class FastAPIProject:
         self.root = Path(root).resolve()
         if self.root.is_file():
             self.root = self.root.parent
-        self.definitions = {
-            (str(Path(d.filename).resolve()), int(d.line)): d
-            for d in definitions.values()
-            if getattr(d, "type", None) in {"function", "method", "class"}
-        }
+        resolved_str: dict[object, str] = {}
+        self.definitions = {}
+        for d in definitions.values():
+            if getattr(d, "type", None) not in {"function", "method", "class"}:
+                continue
+            raw_file = d.filename
+            file_str = resolved_str.get(raw_file)
+            if file_str is None:
+                file_str = str(Path(raw_file).resolve())
+                resolved_str[raw_file] = file_str
+            self.definitions[(file_str, int(d.line))] = d
         self.modules = {}
         for parsed in parsed_files:
-            path = Path(parsed.path).resolve()
+            raw_path = parsed.path
+            file_str = resolved_str.get(raw_path)
+            if file_str is None:
+                path = Path(raw_path).resolve()
+                resolved_str[raw_path] = str(path)
+            else:
+                path = Path(file_str)
             try:
                 path.relative_to(self.root)
             except ValueError:

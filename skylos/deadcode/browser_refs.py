@@ -516,6 +516,10 @@ def _top_level_browser_names(source: str) -> set[str]:
 
 
 _HTML_START_TAG_RE = re.compile(r"<[A-Za-z]")
+_LT_OR_LT_ESCAPE_RE = re.compile(
+    r"<|\\(?:x3c|u003c|U0000003c|0?74|N\{)",
+    re.IGNORECASE,
+)
 _BROWSER_HTML_HINT_RE = re.compile(
     rf"(?:<script\b|javascript:|\b(?:href|src|action)\s*=|\bon(?:{_DOM_EVENT_ATTRIBUTES})\b)",
     re.IGNORECASE,
@@ -531,7 +535,7 @@ def _may_contain_browser_html(text: str) -> bool:
 
 
 def _html_templates_by_scope(tree: ast.Module) -> dict[int, list[str]]:
-    """Keep decoded markup and dynamic templates whose contents are unknown."""
+    """Collect browser-HTML string templates per top-level scope before proof setup."""
     scopes: list[ast.AST] = [tree]
     for stmt in tree.body:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -541,7 +545,7 @@ def _html_templates_by_scope(tree: ast.Module) -> dict[int, list[str]]:
         matched = [
             template
             for template in _python_string_templates(scope)
-            if _PLACEHOLDER in template or _may_contain_browser_html(template)
+            if _may_contain_browser_html(template)
         ]
         if matched:
             by_scope[id(scope)] = matched
@@ -559,6 +563,8 @@ def _python_string_browser_names(
             continue
         source = _read_text(root, file_path, source_cache)
         if not source or ("'" not in source and '"' not in source):
+            continue
+        if not _LT_OR_LT_ESCAPE_RE.search(source):
             continue
         cached_source, tree = load_python_module(file_path, MODE_STRICT)
         if cached_source != source or tree is None:
@@ -600,6 +606,9 @@ def _is_string_template_node(node: ast.AST) -> bool:
     return isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add)
 
 
+_TEMPLATE_WALK_TYPES = (ast.Expr, ast.Constant, ast.JoinedStr, ast.BinOp)
+
+
 def _python_string_templates(tree: ast.AST):
     """Each string a Python expression builds, computed parts as placeholders.
 
@@ -609,7 +618,7 @@ def _python_string_templates(tree: ast.AST):
 
     candidates: list[ast.AST] = []
     skipped: set[int] = set()
-    for node in _scope_nodes(tree):
+    for node in _scope_nodes(tree, only=_TEMPLATE_WALK_TYPES):
         if isinstance(node, ast.Expr):
             if (
                 _is_string_template_node(node.value)

@@ -1590,19 +1590,32 @@ def find_web_framework_targets(
     if not callback_bindings:
         # Settings modules without a django/flask import must define
         # ``INSTALLED_APPS`` (see ``_looks_like_settings``).
-        may_have_settings = False
-        for module in parsed_list:
-            source = parsed_source(module)
-            if source is None or "INSTALLED_APPS" in source:
-                may_have_settings = True
-                break
-        if not may_have_settings:
+        settings_candidates = [
+            module
+            for module in parsed_list
+            if (source := parsed_source(module)) is None or "INSTALLED_APPS" in source
+        ]
+        if not settings_candidates:
             return []
-    executed = _executed_definitions(index)
-    modules = [
-        _WebScanner(index, module, executed, callback_bindings).collect()
-        for module in parsed_list
-    ]
+        executed = _executed_definitions(index)
+        candidate_evidence = {
+            id(module): _WebScanner(index, module, executed, False).collect()
+            for module in settings_candidates
+        }
+        if not any(_looks_like_settings(ev) for ev in candidate_evidence.values()):
+            return []
+        modules = [
+            candidate_evidence[id(module)]
+            if id(module) in candidate_evidence
+            else _WebScanner(index, module, executed, False).collect()
+            for module in parsed_list
+        ]
+    else:
+        executed = _executed_definitions(index)
+        modules = [
+            _WebScanner(index, module, executed, callback_bindings).collect()
+            for module in parsed_list
+        ]
     start_phase(progress_callback, "linking web framework registrations")
     scanners = {module.module: module for module in modules}
     has_framework_import = callback_bindings

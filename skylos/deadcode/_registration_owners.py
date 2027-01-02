@@ -10,7 +10,26 @@ from __future__ import annotations
 import ast
 from collections.abc import Callable
 
-from skylos.deadcode._registration_common import _FUNCTION_NODES
+from skylos.deadcode._registration_common import (
+    _FUNCTION_NODES,
+    _child_stmt_blocks,
+    _non_leaf_children,
+)
+
+_SCOPE_NODES = (*_FUNCTION_NODES, ast.ClassDef, ast.Lambda)
+_ASSIGN_NODES = (ast.Assign, ast.AnnAssign, ast.NamedExpr, ast.With, ast.AsyncWith)
+_SKIP_READ_NODES = (ast.Import, ast.ImportFrom)
+
+
+def _has_decorated_descendant(node: ast.AST) -> bool:
+    stack: list[ast.stmt] = list(getattr(node, "body", ()))
+    while stack:
+        stmt = stack.pop()
+        if isinstance(stmt, (*_FUNCTION_NODES, ast.ClassDef)) and stmt.decorator_list:
+            return True
+        for block in _child_stmt_blocks(stmt):
+            stack.extend(block)
+    return False
 
 _WRAPPER_WORDS = frozenset(
     """
@@ -56,27 +75,70 @@ class DecoratorOwners:
     """Find the bindings visible where each decorator is evaluated."""
 
     def __init__(self, tree: ast.Module, origin: Callable[[ast.AST], str | None]):
+        self._tree = tree
         self._origin = origin
         self._module = _Bindings()
         self._decorators: dict[ast.AST, _Bindings] = {}
-        self._read(tree)
+        self._nested_loaded = False
+        self._read_module(tree)
 
-    def _read(self, tree: ast.Module) -> None:
-        pending = [(tree, self._module)]
+    def module_bound_names(self):
+        return self._module.values.keys()
+
+    def _read_module(self, tree: ast.Module) -> None:
+        pending: list[ast.AST] = [tree]
         while pending:
-            node, scope = pending.pop()
-            if isinstance(node, (*_FUNCTION_NODES, ast.ClassDef, ast.Lambda)):
-                if getattr(node, "decorator_list", None):
-                    self._decorators[node] = scope
-                scope = scope.child(node)
-            if isinstance(node, ast.arg):
-                scope.values.setdefault(node.arg, []).append(None)
+            node = pending.pop()
+            if isinstance(node, _SCOPE_NODES) or isinstance(node, _SKIP_READ_NODES):
+                continue
+            if isinstance(node, _ASSIGN_NODES):
+                for target, value in _assignments(node):
+                    self._module.values.setdefault(target, []).append(value)
+            pending.extend(_non_leaf_children(node))
+
+    def _record_nested_binding(self, node: ast.AST, scope: _Bindings) -> None:
+        if isinstance(node, ast.arg):
+            scope.values.setdefault(node.arg, []).append(None)
+            return
+        if isinstance(node, _ASSIGN_NODES):
             for target, value in _assignments(node):
                 scope.values.setdefault(target, []).append(value)
-            pending.extend((child, scope) for child in ast.iter_child_nodes(node))
+
+    def _visit_scope_node(
+        self,
+        node: ast.AST,
+        scope: _Bindings,
+        pending: list[tuple[ast.AST, _Bindings]],
+    ) -> None:
+        if getattr(node, "decorator_list", None):
+            self._decorators[node] = scope
+        if isinstance(node, ast.Lambda) or not _has_decorated_descendant(node):
+            return
+        child_scope = scope.child(node)
+        pending.extend((child, child_scope) for child in _non_leaf_children(node))
+
+    def _ensure_nested_scopes(self) -> None:
+        if self._nested_loaded:
+            return
+        self._nested_loaded = True
+        pending: list[tuple[ast.AST, _Bindings]] = [
+            (child, self._module) for child in _non_leaf_children(self._tree)
+        ]
+        while pending:
+            node, scope = pending.pop()
+            if isinstance(node, _SKIP_READ_NODES):
+                continue
+            if isinstance(node, _SCOPE_NODES):
+                self._visit_scope_node(node, scope, pending)
+                continue
+            if scope is not self._module:
+                self._record_nested_binding(node, scope)
+            pending.extend((child, scope) for child in _non_leaf_children(node))
 
     def sources(self, root: str, function: ast.AST) -> list[str | None]:
         """Follow aliases from the scope in which each assignment happened."""
+        if function is not self._tree:
+            self._ensure_nested_scopes()
         scope = self._decorators.get(function, self._module).lookup(root)
         if scope is None:
             return []
