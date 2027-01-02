@@ -497,6 +497,39 @@ def test_pool_shuts_down_and_waits_after_normal_completion(monkeypatch, tmp_path
     assert created[0].shutdown_calls == [(True, False)]
 
 
+def _worker_after_annotated_module(path):
+    from skylos.rules.danger.calls import DangerousCallsRule
+
+    previous = ast.parse("previous_module_value = (a + b < -c and d)")
+    DangerousCallsRule()._annotate_parents(previous)
+    return ps._worker(
+        path,
+        path.stem,
+        None,
+        full_scan=False,
+        enable_danger_rules=False,
+        enable_quality_rules=False,
+        project_root=path.parent,
+    )
+
+
+def test_worker_does_not_send_another_module_via_shared_ast_tokens(tmp_path):
+    path = tmp_path / "current.py"
+    source = "def f(a, b, c, d):\n    return a + b < -c and d\n"
+    path.write_text(source, encoding="utf-8")
+    with ps.ProcessPoolExecutor(max_workers=1, initializer=ps._ignore_sigint) as pool:
+        _, result = pool.submit(_worker_after_annotated_module, path).result(timeout=30)
+
+    assert b"previous_module_value" not in pickle.dumps(result)
+    function = next(item.node for item in result[0] if item.name == "current.f")
+    assert function.body[0].value.parent is function.body[0]
+    assert ast.dump(function) == ast.dump(ast.parse(source).body[0])
+    tokens = (ast.expr_context, ast.operator, ast.unaryop, ast.boolop, ast.cmpop)
+    for node in ast.walk(function):
+        if isinstance(node, tokens):
+            assert not hasattr(node, "parent")
+
+
 def test_python_danger_worker_results_do_not_need_parent_retry(monkeypatch, tmp_path):
     """Danger rules cache flow state on the module; worker results must still
     cross the process boundary instead of being recomputed in the parent."""

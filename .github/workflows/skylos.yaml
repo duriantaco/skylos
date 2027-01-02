@@ -10,7 +10,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: skylos-advisory-${{ github.event.pull_request.number || github.ref }}
+  # Only updates to the same PR may replace an earlier scan. Each push
+  # has its own diff base and needs its own report.
+  group: skylos-advisory-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -119,6 +121,10 @@ jobs:
         env:
           REPORT: skylos_${{ github.run_number }}_${{ github.sha }}.json
           DIFF_BASE: ${{ steps.diff.outputs.base }}
+          # Keep per-file timeouts with a small worker pool. Fresh runners
+          # have no previous file results to reuse and discard the cache.
+          SKYLOS_JOBS: "2"
+          SKYLOS_NO_FILE_CACHE: "1"
           # Give the large self-scan additional verification time while
           # retaining a two-minute grep-verification limit.
           SKYLOS_GREP_BUDGET: "120"
@@ -126,14 +132,34 @@ jobs:
         shell: bash
         run: |
           echo "REPORT=$REPORT" >> "$GITHUB_OUTPUT"
+          # A runner shutdown can prevent later diagnostic steps from running.
+          if command -v vmstat >/dev/null; then
+            vmstat -w -t -S M 30 >&2 &
+            stats_pid=$!
+            trap 'if kill -0 "$stats_pid" 2>/dev/null; then kill "$stats_pid"; fi' EXIT
+          fi
           # Large self-scans can exceed 35 minutes. Log timeout signals so a
           # deadline is distinguishable from an external kill in the job log.
           # -I keeps the checked-out PR package off Python's import path.
           # A Python diagnostics thread holds the GIL while dumping frames,
           # avoiding the native watchdog's race with live frame teardown.
           SKYLOS=(timeout --verbose --signal=INT --kill-after=30s 50m .venv/bin/python -I -c '
-          import faulthandler, sys, threading, time, traceback
+          import faulthandler, os, sys, threading, time, traceback
           faulthandler.enable()
+          # PRs use the base scanner. Older bases send entire unrelated modules
+          # through parent links on shared parser tokens. Linux Python 3.11
+          # workers inherit this transport rule without importing PR code.
+          if os.environ.get("GITHUB_EVENT_NAME") == "pull_request":
+              import ast
+              from multiprocessing.reduction import ForkingPickler
+              def reduce_token(token):
+                  state = vars(token).copy()
+                  state.pop("parent", None)
+                  return type(token), (), state
+              tokens = (ast.expr_context, ast.operator, ast.unaryop, ast.boolop, ast.cmpop)
+              for cls in vars(ast).values():
+                  if isinstance(cls, type) and issubclass(cls, tokens):
+                      ForkingPickler.register(cls, reduce_token)
           main_thread = threading.main_thread().ident
           def report_progress():
               while True:

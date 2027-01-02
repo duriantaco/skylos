@@ -331,7 +331,10 @@ def _verify_diff_file(
             for check in result.get("contract_checks", [])
             if isinstance(check, dict)
         )
-    if result.get("status") == "incomplete":
+    coverage = result.get("coverage")
+    if result.get("status") == "incomplete" or (
+        isinstance(coverage, dict) and coverage.get("state") == "incomplete"
+    ):
         incomplete.append(rel)
     for finding in _result_findings(result):
         rng = finding.get("range") or {}

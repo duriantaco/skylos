@@ -64,12 +64,17 @@ def analysis_result_incomplete(result: object) -> bool:
     if not isinstance(summary, Mapping):
         return False
     grep_verify = summary.get("grep_verify")
+    dep_imports = summary.get("dependency_imports")
     return bool(
         summary.get("incomplete_languages")
         or summary.get("grade_unavailable_reason") == "analysis_incomplete"
         or (
             isinstance(grep_verify, Mapping)
             and grep_verify.get("complete") is False
+        )
+        or (
+            isinstance(dep_imports, Mapping)
+            and dep_imports.get("registry_unreachable") is True
         )
     )
 

@@ -525,6 +525,64 @@ def _range_for_payload(line_range: tuple[int, int] | None) -> dict[str, int] | N
     return {"start_line": start, "end_line": end}
 
 
+def _coverage_checks(coverage: dict[str, Any] | None) -> list[dict[str, Any]]:
+    if not isinstance(coverage, dict) or not isinstance(coverage.get("checks"), list):
+        return []
+    return [check for check in coverage["checks"] if isinstance(check, dict)]
+
+
+def _registry_unreachable_note(coverage: dict[str, Any] | None) -> str | None:
+    from skylos.core.dependency_registry_coverage import (
+        DEPENDENCY_REGISTRY_CHECK_ID,
+        dependency_registry_summary_text,
+    )
+
+    for check in _coverage_checks(coverage):
+        if (
+            check.get("id") == DEPENDENCY_REGISTRY_CHECK_ID
+            and check.get("outcome") == "incomplete"
+        ):
+            count = _optional_int(check.get("skipped_references")) or 0
+            return dependency_registry_summary_text(
+                check.get("registries_unreachable") or (), count
+            )
+    return None
+
+
+def _count_incomplete_reason(skipped: int, incomplete: int) -> str | None:
+    if skipped:
+        noun = "reference" if skipped == 1 else "references"
+        return f"{skipped} {noun} could not be proven"
+    if incomplete:
+        noun = "required check" if incomplete == 1 else "required checks"
+        return f"{incomplete} {noun} did not complete"
+    return None
+
+
+def _incomplete_summary(coverage: dict[str, Any] | None) -> str:
+    from skylos.core.dependency_registry_coverage import DEPENDENCY_REGISTRY_CHECK_ID
+
+    registry_note = _registry_unreachable_note(coverage)
+    if registry_note:
+        others = [
+            check
+            for check in _coverage_checks(coverage)
+            if check.get("id") != DEPENDENCY_REGISTRY_CHECK_ID
+        ]
+        other_skipped = sum(
+            max(0, _optional_int(c.get("skipped_references")) or 0) for c in others
+        )
+        other_incomplete = sum(1 for c in others if c.get("outcome") == "incomplete")
+        other_note = _count_incomplete_reason(other_skipped, other_incomplete)
+        detail = f"{registry_note}; {other_note}" if other_note else registry_note
+        return f"Verification incomplete: {detail}"
+
+    reason = _count_incomplete_reason(
+        _skipped_reference_count(coverage), _incomplete_check_count(coverage)
+    )
+    return f"Verification incomplete: {reason or 'required checks did not complete'}"
+
+
 def _summary(
     findings: list[dict[str, Any]],
     status: str,
@@ -535,22 +593,7 @@ def _summary(
     count = len(findings)
     if count == 0:
         if status == "incomplete":
-            skipped = _skipped_reference_count(coverage)
-            if skipped == 1:
-                return "Verification incomplete: 1 reference could not be proven"
-            if skipped:
-                return (
-                    f"Verification incomplete: {skipped} references could not be proven"
-                )
-            incomplete_checks = _incomplete_check_count(coverage)
-            if incomplete_checks == 1:
-                return "Verification incomplete: 1 required check did not complete"
-            if incomplete_checks:
-                return (
-                    "Verification incomplete: "
-                    f"{incomplete_checks} required checks did not complete"
-                )
-            return "Verification incomplete: required checks did not complete"
+            return _incomplete_summary(coverage)
         out_of_scope = _out_of_scope_reference_count(coverage)
         if out_of_scope:
             noun = "reference" if out_of_scope == 1 else "references"

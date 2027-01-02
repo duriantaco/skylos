@@ -720,3 +720,162 @@ def test_dart_overlay_rejects_changed_interfaces_without_partial_writes(
 
     assert result.returncode != 0
     assert target.read_text(encoding="utf-8") == source
+
+
+_REGISTRY_STEP = "Report incomplete registry coverage in isolated comparisons"
+
+# The workflow step patches this small runner interface without importing
+# a detector or starting Docker.
+_PRIMER_RUNNER_INTERFACE = """
+from dataclasses import dataclass
+from types import SimpleNamespace
+
+@dataclass(frozen=True)
+class Outcome:
+    returncode: int | None
+    findings: tuple = ("parsed finding",)
+    error: object = None
+
+class ContainerExecution:
+    isolation = SimpleNamespace(enforced=True)
+
+class Runner:
+    _adapter = SimpleNamespace(name="skylos")
+
+    def _parse_outcome(self, item, *, side, result, root):
+        return result.outcome
+
+    def invoke(self, item, result, execution, side="head"):
+        return self._parse_outcome(
+            item, side=side, result=result, root=None,
+        )
+
+    def report(self, base, head, source_warnings):
+        return SimpleNamespace(
+            source_warnings=source_warnings,
+        )
+"""
+
+
+@pytest.fixture
+def registry_runner(tmp_path, monkeypatch):
+    target = tmp_path / "_liveness_primer/liveness_primer/runner.py"
+    target.parent.mkdir(parents=True)
+    target.write_text(_PRIMER_RUNNER_INTERFACE, encoding="utf-8")
+    result = _run_workflow_step(tmp_path, _REGISTRY_STEP)
+    assert result.returncode == 0, result.stderr
+    assert "offline" in (tmp_path / "step summary.md").read_text().lower()
+    adapter = ModuleType("liveness_primer.tools.skylos")
+    adapter._load_document = json.loads
+    monkeypatch.setitem(sys.modules, adapter.__name__, adapter)
+    return _overlay_interface(target, monkeypatch)
+
+
+def _registry_invocation(module):
+    from skylos.core.gate_incomplete import analysis_coverage, coverage_record
+
+    summary = {
+        "dependency_imports": {
+            "registry_unreachable": True,
+            "registries_unreachable": ["pypi"],
+            "registry_unverified_count": 2,
+        }
+    }
+    document = {"analysis_summary": summary, "analysis_errors": []}
+    summary["analysis_coverage"] = coverage_record(analysis_coverage(document))
+    outcome = module.Outcome(2, error=SimpleNamespace(detail="exit code 2"))
+    settings = SimpleNamespace(analyses=("ai-defects",), command=None, args=())
+    item = SimpleNamespace(settings=settings)
+    result = SimpleNamespace(
+        outcome=outcome, stdout=json.dumps(document), stderr="", timed_out=False
+    )
+    return item, result
+
+
+def test_offline_registry_warning_keeps_exit_findings_and_other_warnings(
+    registry_runner,
+):
+    module = registry_runner
+    item, result = _registry_invocation(module)
+    runner = module.Runner()
+    execution = module.ContainerExecution()
+    base = runner.invoke(item, result, execution, side="base")
+    document = json.loads(result.stdout)
+    document["analysis_errors"].append({"kind": "grep_verification_incomplete"})
+    result.stdout = json.dumps(document)
+    result.outcome.error.detail = "exit code 2: grep_verification_incomplete"
+    head = runner.invoke(item, result, execution)
+    for outcome in (base, head):
+        assert outcome.returncode == 2
+        assert outcome.findings == result.outcome.findings
+        assert outcome.error is None
+    warnings = runner.report(base, head, ("source unavailable",)).source_warnings
+    assert warnings[0] == "source unavailable"
+    assert "base dependency verification incomplete" in warnings[1]
+    assert "head dependency verification incomplete" in warnings[2]
+    assert "pypi: 2" in warnings[2]
+    assert "exit code 2: grep_verification_incomplete" in warnings[2]
+
+
+def test_offline_registry_overlay_preserves_other_blockers(registry_runner):
+    module = registry_runner
+    item, result = _registry_invocation(module)
+    runner = module.Runner()
+    execution = module.ContainerExecution()
+    document = json.loads(result.stdout)
+    coverage = document["analysis_summary"]["analysis_coverage"]
+    blockers = coverage["blocking_reasons"]
+    blockers.append({"message": "analysis failed"})
+    result.stdout = json.dumps(document)
+    assert runner.invoke(item, result, execution) is result.outcome
+    blockers.pop()
+    result.stdout = json.dumps({**document, "type_check": {"complete": False}})
+    assert runner.invoke(item, result, execution) is result.outcome
+    document["analysis_errors"].append({"kind": "dependency_hallucination_scan_error"})
+    result.stdout = json.dumps(document)
+    assert runner.invoke(item, result, execution) is result.outcome
+    document["analysis_errors"].clear()
+    del blockers[0]["code"]
+    result.stdout = json.dumps(document)
+    assert runner.invoke(item, result, execution) is result.outcome
+
+
+def test_registry_overlay_needs_isolation_and_usable_output(registry_runner):
+    module = registry_runner
+    runner = module.Runner()
+    execution = module.ContainerExecution()
+    item, result = _registry_invocation(module)
+    assert runner.invoke(item, result, object()) is result.outcome
+    item.settings.args = ("--gate",)
+    assert runner.invoke(item, result, execution) is result.outcome
+    item.settings.args = ()
+    result.timed_out = True
+    assert runner.invoke(item, result, execution) is result.outcome
+    result.timed_out = False
+    result.stderr = "unexpected failure"
+    assert runner.invoke(item, result, execution) is result.outcome
+    result.stderr = ""
+    result.outcome = module.Outcome(1, error=result.outcome.error)
+    assert runner.invoke(item, result, execution) is result.outcome
+    result.outcome = module.Outcome(2, findings=None, error=result.outcome.error)
+    result.stdout = "{"
+    assert runner.invoke(item, result, execution) is result.outcome
+
+
+def test_registry_overlay_runs_before_comparison():
+    workflow = _workflow()
+    steps = workflow["jobs"]["blast-radius"]["steps"]
+    names = [step["name"] for step in steps]
+    index = names.index(_REGISTRY_STEP)
+    assert names.index("Check out pinned liveness_primer") < index
+    assert index < names.index(_comparison_step(workflow)["name"])
+
+
+def test_registry_overlay_rejects_changed_runner_without_writing(tmp_path):
+    target = tmp_path / "_liveness_primer/liveness_primer/runner.py"
+    target.parent.mkdir(parents=True)
+    changed = _PRIMER_RUNNER_INTERFACE.replace("self._parse_outcome(", "self.parse(")
+    target.write_text(changed, encoding="utf-8")
+    result = _run_workflow_step(tmp_path, _REGISTRY_STEP)
+    assert result.returncode != 0
+    assert target.read_text(encoding="utf-8") == changed

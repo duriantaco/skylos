@@ -196,6 +196,15 @@ def _coverage(result, scanned_checks):
         reasons.append("ai_verification_incomplete")
         incomplete_checks.append("ai_defects")
         limited_checks.append("ai_defects")
+    dep_imports = summary.get("dependency_imports")
+    if (
+        "ai_defects" in scanned_checks
+        and isinstance(dep_imports, Mapping)
+        and dep_imports.get("registry_unreachable") is True
+    ):
+        reasons.append("dependency_registry_unreachable")
+        incomplete_checks.append("ai_defects")
+        limited_checks.append("ai_defects")
     scope = summary.get("comparison_scope")
     partial = isinstance(scope, Mapping) and (
         scope.get("changed_files_only") is True

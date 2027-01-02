@@ -13,6 +13,10 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from skylos.core.dependency_registry_coverage import (
+    DEPENDENCY_REGISTRY_RULE_IDS,
+    dependency_registry_summary_text,
+)
 from skylos.core.sca_coverage import (
     NON_REGISTRY_COVERAGE_STATUS,
     valid_non_registry_sca_receipt,
@@ -36,6 +40,13 @@ SCA_REQUIRED_HINT = (
 OSV_HINT = (
     "Skylos looks up advisories at OSV.dev (https://api.osv.dev); check network "
     "or proxy access to it and rerun."
+)
+DEPENDENCY_REGISTRY_HINT = (
+    "Skylos verifies unresolved imports and pinned manifest packages against "
+    "public registries (PyPI, npm, Go module proxy); check network or proxy "
+    "access and rerun. To run without registry checks, omit --ai-defects, add "
+    "SKY-D222 and SKY-D225 to ignore under [tool.skylos], or pass "
+    "--no-dependency-hallucinations to skylos verify."
 )
 PARSE_ERROR_HINT = "Rerun with --verbose to see which file failed to parse and why."
 SCANNER_EXCEPTION_HINT = "Rerun with SKYLOS_DEBUG=1 to print the scanner traceback."
@@ -95,6 +106,7 @@ class IncompleteReason:
     text: str
     details: tuple[str, ...] = ()
     hint: str | None = None
+    code: str | None = None
 
 
 # Coverage gaps: one file (or one language's files) was not analysed, or grep
@@ -189,6 +201,10 @@ def incomplete_analysis_reasons(results) -> list[IncompleteReason]:
     sca_reason = _blocking_sca_reason(summary.get("sca_coverage"))
     if sca_reason is not None:
         reasons.append(sca_reason)
+
+    registry_reason = _blocking_dependency_registry_reason(summary)
+    if registry_reason is not None:
+        reasons.append(registry_reason)
 
     reasons.extend(reason for reason, _rules in _configuration_gaps(summary))
     return reasons
@@ -299,6 +315,10 @@ def analysis_coverage(
     if sca_reason is not None:
         blocking.append(sca_reason)
 
+    registry_reason = _blocking_dependency_registry_reason(summary)
+    if registry_reason is not None:
+        blocking.append(registry_reason)
+
     if sql_gaps:
         gaps.append(_unchecked_files_reason(sql_gaps, source_count))
         file_gaps.extend(sql_gaps)
@@ -340,11 +360,14 @@ def coverage_record(coverage):
 
 
 def reason_record(reason):
-    return {
+    record = {
         "message": reason.text,
         "details": list(reason.details),
         "hint": reason.hint,
     }
+    if reason.code is not None:
+        record["code"] = reason.code
+    return record
 
 
 def _safe_len(value):
@@ -553,6 +576,42 @@ def _blocking_sca_reason(coverage):
     ):
         return _sca_reason(coverage)
     return None
+
+
+def _string_items(value, *, clip_chars=0):
+    if not isinstance(value, list):
+        return []
+    result = []
+    for item in value:
+        if isinstance(item, str) and item:
+            result.append(_clip(item, clip_chars) if clip_chars else item)
+    return result
+
+
+def _blocking_dependency_registry_reason(summary):
+    dep_imports = summary.get("dependency_imports")
+    if (
+        not isinstance(dep_imports, dict)
+        or dep_imports.get("registry_unreachable") is not True
+    ):
+        return None
+    selected = normalize_rule_ids(summary.get("selected_rules"))
+    if selected and not (selected & DEPENDENCY_REGISTRY_RULE_IDS):
+        return None
+    registries = _string_items(dep_imports.get("registries_unreachable"))
+    items = _string_items(
+        dep_imports.get("registry_unverified") or dep_imports.get("unverified_imports"),
+        clip_chars=120,
+    )
+    count = _positive_int(dep_imports.get("registry_unverified_count")) or len(items)
+    detail_text = dependency_registry_summary_text(registries, count)
+    details = tuple(_bounded_lines(items, count)) if items else ()
+    return IncompleteReason(
+        f"Dependency existence check incomplete: {detail_text}",
+        details,
+        DEPENDENCY_REGISTRY_HINT,
+        code="dependency_registry_unreachable",
+    )
 
 
 def _count_noun(count, singular, plural=None):

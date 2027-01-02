@@ -25,18 +25,18 @@ The primer builds two Skylos revisions in separate managed environments:
 
 Both revisions scan the same commit-pinned corpus projects. The workflow uses
 the primer's packaged corpus, `--all`, one detector invocation at a time, and
-a 300-second default timeout per invocation. Serial scheduling gives each
+a 900-second default timeout per invocation. Serial scheduling gives each
 revision the runner's resources without another detector competing for them.
 It keeps the detector's automatic worker count and default grep verification;
 the adapter gives both revisions the same 150-second grep budget. Timeouts
-remain failures. The job has a 45-minute limit.
+remain failures. The job has a 75-minute limit.
 The primer and Actions are pinned to full commits; uv is pinned to `0.12.5`.
 Python `3.13` runs the harness. Docker builder/runtime images supply the
 detector interpreter, whose version and image digests appear in the report.
 The primer's dependencies use its lockfile.
 
 The current primer pin is
-[`1438a928dd00cbb3b1098a9edc82480f43daabdb`](https://github.com/mcdigman/liveness_primer/tree/1438a928dd00cbb3b1098a9edc82480f43daabdb).
+[`a62b8d97b2e9c89d68823df83698ce5d730dfde3`](https://github.com/mcdigman/liveness_primer/tree/a62b8d97b2e9c89d68823df83698ce5d730dfde3).
 Its packaged corpus selects 31 projects eligible for Skylos across multiple
 languages. The adapter compares dead-code findings, including unused files,
 and circular dependencies. Each project's corpus settings select its security,
@@ -48,6 +48,21 @@ Both detector revisions receive the same Go engine built from the exact PR
 base. Changes to the Go engine are outside this comparison's coverage. The
 workflow also applies a checked compatibility overlay to install the named
 Dart extra for the full corpus; other optional extras remain excluded.
+
+### Offline dependency checks
+
+Both containers run without network access. Skylos can still compare local
+findings, but checks that need PyPI, npm or the Go module proxy can remain
+incomplete. Skylos exits `2` in that case.
+
+The workflow keeps the parsed findings and reports the affected side,
+registries, unverified package count and exit code under `warning[source]`
+in Markdown and `source_warnings` in JSON. This requires a successful parse
+with findings and a single blocker coded `dependency_registry_unreachable`
+in an isolated `--ai-defects` scan. Nonblocking grep warnings stay visible.
+Other blockers, crashes, timeouts and unusable output still fail the job.
+This comparison cannot establish whether unverified packages exist.
+Skylos gates and `skylos verify` keep their normal exit behavior.
 
 ## Read a PR report
 
@@ -76,7 +91,7 @@ accept or reject a PR solely because its total finding count went down or up.
 ## Reproduce a comparison
 
 Use a disposable Linux environment without credentials, with Docker, Git,
-Python 3.13 for the harness, Go 1.22, and uv 0.12.5 available. Managed runs build
+Python 3.13 for the harness, Go 1.26.11, and uv 0.12.5 available. Managed runs build
 and execute the detector revisions;
 do not run an unfamiliar PR on your everyday development machine. Corpus
 projects are static-analysis inputs, not projects whose tests should be run.
@@ -85,19 +100,19 @@ Clone the same primer revision:
 
 ```bash
 git clone https://github.com/mcdigman/liveness_primer.git _liveness_primer
-git -C _liveness_primer checkout --detach 1438a928dd00cbb3b1098a9edc82480f43daabdb
+git -C _liveness_primer checkout --detach a62b8d97b2e9c89d68823df83698ce5d730dfde3
 ```
 
 Replace the two revision placeholders below with the full base and head SHAs
 from the report, not mutable branch names. The head is the reported merge SHA,
 not necessarily the PR branch tip.
 
-Before running the comparison, follow the workflow's **Build trusted base Go
-engine** and **Enable Dart support for the full corpus** steps. Build the Go
-binary from a separate checkout at the exact base SHA, then set `SKYLOS_GO_BIN`
-to its absolute path. Apply the workflow's Dart overlay to the pinned primer
-checkout named `_liveness_primer`. These prerequisites are required to match
-CI's coverage; an unmodified primer command does not reproduce them.
+Follow **Build trusted base Go engine** in the workflow using a separate checkout
+at the exact base SHA, then set `SKYLOS_GO_BIN` to the binary's absolute path.
+Apply **Enable Dart support for the full corpus** and **Report incomplete
+registry coverage in isolated comparisons** to the pinned checkout named
+`_liveness_primer`. Set `GITHUB_STEP_SUMMARY` to a writable Markdown file when
+running these steps locally.
 
 ```bash
 uv run --project _liveness_primer --python 3.13 --locked liveness-primer run \
@@ -110,7 +125,7 @@ uv run --project _liveness_primer --python 3.13 --locked liveness-primer run \
   --output github \
   --json-out liveness-primer-report.json \
   --jobs 1 \
-  --timeout 300
+  --timeout 900
 ```
 
 The pinned primer requires enforced network isolation for managed runs on

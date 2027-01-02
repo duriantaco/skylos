@@ -146,6 +146,97 @@ jobs:
           print("Comparison containers will install skylos[dart]; cache identity includes the selected extra.")
           PY
 
+      # Remove this overlay when Primer can report incomplete registry
+      # coverage separately from a detector failure in container mode.
+      - name: Report incomplete registry coverage in isolated comparisons
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python - <<'PY'
+          from pathlib import Path
+
+          path = Path("_liveness_primer/liveness_primer/runner.py")
+          source = path.read_text(encoding="utf-8")
+          changes = (
+              (
+                  "    returncode: int | None\n",
+                  "    returncode: int | None\n    coverage_warning: str | None = None\n",
+              ),
+              ("return self._parse_outcome(\n", "return _offline_coverage(self, execution,\n"),
+              (
+                  "            source_warnings=source_warnings,\n",
+                  "            source_warnings=source_warnings + tuple(\n"
+                  "                s.coverage_warning for s in (base, head) if s.coverage_warning\n"
+                  "            ),\n",
+              ),
+          )
+          for before, after in changes:
+              if source.count(before) != 1:
+                  raise SystemExit("Coverage overlay does not match the pinned liveness-primer runner")
+              source = source.replace(before, after)
+
+          source += '''
+
+          def _offline_coverage(runner, execution, item, *, side, result, root):
+              from dataclasses import replace
+              from liveness_primer.tools.skylos import _load_document
+
+              outcome = runner._parse_outcome(item, side=side, result=result, root=root)
+              settings = item.settings
+              if not (
+                  isinstance(execution, ContainerExecution) and execution.isolation.enforced
+                  and runner._adapter.name == "skylos" and "ai-defects" in settings.analyses
+                  and settings.command is None and not settings.args
+                  and outcome.returncode == 2 and not result.timed_out and not result.stderr.strip()
+                  and outcome.findings and outcome.error is not None
+              ):
+                  return outcome
+
+              document = _load_document(result.stdout)
+              match document:
+                  case {"analysis_errors": list() as errors, "analysis_summary": {
+                      "analysis_coverage": {
+                          "status": "incomplete", "exit_blocking": True,
+                          "blocking_reasons": [{"code": "dependency_registry_unreachable"}],
+                      },
+                      "dependency_imports": {
+                          "registry_unreachable": True, "registries_unreachable": list() as registries,
+                          "registry_unverified_count": count,
+                      },
+                  }}:
+                      pass
+                  case _:
+                      return outcome
+
+              if not registries or not all(r in ("pypi", "npm", "go") for r in registries):
+                  return outcome
+              if type(count) is not int or count <= 0:
+                  return outcome
+              if any(key in document for key in ("gate", "type_check", "test_coverage", "duplication")):
+                  return outcome
+              # Non-strict grep gaps are warnings. Retain their diagnostic from Primer.
+              grep_gaps = ("grep_verification_incomplete", "grep_budget_exhausted")
+              if any(not isinstance(e, dict) or e.get("kind") not in grep_gaps for e in errors):
+                  return outcome
+
+              warning = (
+                  f"{side} dependency verification incomplete (offline). "
+                  f"Unverified packages via {', '.join(registries)}: {count}. {outcome.error.detail}"
+              )
+              return replace(outcome, error=None, coverage_warning=warning)
+          '''
+          compile(source, str(path), "exec")
+          path.write_text(source, encoding="utf-8")
+          PY
+
+          {
+            echo "## Offline dependency checks"
+            echo
+            echo "Both containers run without network access. See warning[source] for each incomplete"
+            echo "registry check, the number of unverified packages and the Skylos exit code."
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Compare base with the pull request merge result
         env:
           SKYLOS_REPOSITORY: ${{ github.server_url }}/${{ github.repository }}
