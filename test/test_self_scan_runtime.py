@@ -63,6 +63,33 @@ def installed_scanner(tmp_path_factory):
     )
     probe_module = "diagnostics_probe"
     write_fixture(purelib, "skylos/__init__.py", "")
+    write_fixture(
+        purelib, "skylos/rules/ai_defect/manifest_dependency_hallucination.py",
+        """def _unique_dependencies(items):
+    return list(dict.fromkeys(items))
+
+def _is_checkable_manifest_dependency(item):
+    return item.startswith("public")
+
+def check_dependency_version_status(*args):
+    return "unknown"
+
+def _status_checker(checker):
+    return check_dependency_version_status
+""",
+    )
+    write_fixture(
+        purelib, "skylos/rules/ai_defect/dependency_hallucination.py",
+        """import time
+
+def _budgeted_pypi_status(name, ctx):
+    if ctx.get("registry_deadline") is None:
+        ctx["registry_deadline"] = time.monotonic() + 30
+    if time.monotonic() >= ctx["registry_deadline"]:
+        return "unknown"
+    return name
+""",
+    )
     write_fixture(purelib, "skylos/entry.py", f"""import faulthandler
 import json
 import os
@@ -71,6 +98,17 @@ from pathlib import Path
 
 def main():
     from {probe_module} import dump_completed, scan_started
+    if os.environ.get("SCAN_PROBE_REGISTRY"):
+        from skylos.rules.ai_defect import dependency_hallucination as imports
+        from skylos.rules.ai_defect import manifest_dependency_hallucination as manifests
+        items = ["other", "public-b", "public-a", "other", "last"]
+        assert manifests._unique_dependencies(items) == [
+            "public-b", "public-a", "other", "last"
+        ]
+        assert imports._budgeted_pypi_status("unknown", {{}}) == "unknown"
+        deadline = {{"registry_deadline": 0}}
+        assert imports._budgeted_pypi_status("exists", deadline) == "unknown"
+        assert deadline["registry_deadline"] == 0
     if os.environ.get("SCAN_PROBE_AST"):
         import ast
         from multiprocessing.reduction import ForkingPickler
@@ -232,6 +270,17 @@ raise RuntimeError("untrusted checkout import")
         check=False,
     )
     return result, env
+
+
+def test_pr_scan_checks_public_entries_first_and_propagates_incomplete(
+    tmp_path, installed_scanner, monkeypatch
+):
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.setenv("SCAN_PROBE_REGISTRY", "1")
+    result, _ = _run_scan(tmp_path, installed_scanner, diff="a" * 40, status=2)
+    assert result.returncode == 0, result.stderr
+    assert "status=2" in (tmp_path / "outputs").read_text().splitlines()
+    assert not (tmp_path / "hostile-imported").exists()
 
 
 def test_pr_scan_with_older_base_keeps_ast_results_file_local(
