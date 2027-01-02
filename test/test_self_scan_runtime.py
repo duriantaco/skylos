@@ -24,6 +24,25 @@ def _step(name):
     return next(item for item in _steps()["steps"] if item.get("name") == name)
 
 
+def test_main_runs_are_independent_and_pr_updates_replace_only_the_same_pr():
+    workflow = yaml.safe_load(WORKFLOW.read_text())
+    assert workflow["concurrency"] == {
+        "group": (
+            "skylos-advisory-${{ github.event_name }}-"
+            "${{ github.event.pull_request.number || github.run_id }}"
+        ),
+        "cancel-in-progress": True,
+    }
+
+
+def test_self_scan_limits_parallelism_and_reports_runner_pressure():
+    step = _step("Run Skylos")
+    assert step["env"]["SKYLOS_JOBS"] == "2"
+    assert step["env"]["SKYLOS_NO_FILE_CACHE"] == "1"
+    assert "vmstat -w -t -S M 30" in step["run"]
+    assert 'kill "$stats_pid"' in step["run"]
+
+
 @pytest.fixture(scope="module")
 def installed_scanner(tmp_path_factory):
     """A real isolated interpreter with a controlled installed CLI provider."""

@@ -10,7 +10,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: skylos-advisory-${{ github.event.pull_request.number || github.ref }}
+  # Only updates to the same PR may replace an earlier scan. Each push
+  # has its own diff base and needs its own report.
+  group: skylos-advisory-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -119,6 +121,10 @@ jobs:
         env:
           REPORT: skylos_${{ github.run_number }}_${{ github.sha }}.json
           DIFF_BASE: ${{ steps.diff.outputs.base }}
+          # Keep per-file timeouts with a small worker pool. Fresh runners
+          # have no previous file results to reuse and discard the cache.
+          SKYLOS_JOBS: "2"
+          SKYLOS_NO_FILE_CACHE: "1"
           # Give the large self-scan additional verification time while
           # retaining a two-minute grep-verification limit.
           SKYLOS_GREP_BUDGET: "120"
@@ -126,6 +132,12 @@ jobs:
         shell: bash
         run: |
           echo "REPORT=$REPORT" >> "$GITHUB_OUTPUT"
+          # A runner shutdown can prevent later diagnostic steps from running.
+          if command -v vmstat >/dev/null; then
+            vmstat -w -t -S M 30 >&2 &
+            stats_pid=$!
+            trap 'if kill -0 "$stats_pid" 2>/dev/null; then kill "$stats_pid"; fi' EXIT
+          fi
           # Large self-scans can exceed 35 minutes. Log timeout signals so a
           # deadline is distinguishable from an external kill in the job log.
           # -I keeps the checked-out PR package off Python's import path.
