@@ -2,9 +2,9 @@
 
 import ast
 import os
-from pathlib import Path
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -115,6 +115,114 @@ def test_same_size_rewrite_with_restored_mtime_invalidates_cached_ast(tmp_path):
     assert complete
     assert before[path].body[0].value.id == "safe"
     assert after[path].body[0].value.id == "evil"
+
+
+def _freeze_change_time(monkeypatch):
+    stamp = project_source._stat_stamp
+    monkeypatch.setattr(project_source, "_stat_stamp", lambda st: (*stamp(st)[:-1], 0))
+
+
+def _rewrite_with_same_stamp(path):
+    original = path.stat()
+    path.write_text("value = 2\n")
+    os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+    assert project_source._stat_stamp(path.stat()) == project_source._stat_stamp(original)
+
+
+def test_equal_file_stamps_do_not_reuse_stale_source_across_calls(tmp_path, monkeypatch):
+    path = _source(tmp_path, "module.py", "value = 1\n")
+    _freeze_change_time(monkeypatch)
+    first, complete = project_source.project_source_snapshot(tmp_path)
+    assert complete
+    unchanged, complete = project_source.project_source_snapshot(tmp_path)
+    assert complete and unchanged is first
+
+    _rewrite_with_same_stamp(path)
+    second, complete = project_source.project_source_snapshot(tmp_path)
+    assert complete
+    assert first[path].body[0].value.value == 1
+    assert second[path].body[0].value.value == 2
+
+
+def test_directory_change_invalidates_equal_stamps_in_session(tmp_path, monkeypatch):
+    path = _source(tmp_path, "pkg/module.py", "value = 1\n")
+    _freeze_change_time(monkeypatch)
+    if sys.platform != "win32":
+        # Windows CI exercises the real recursive notification handle.
+        generation = 0
+
+        def watch(root):
+            initial = generation
+            return lambda: initial == generation
+
+        monkeypatch.setattr(project_source, "_watch_writes", watch, raising=False)
+    with python_ast_cache_session():
+        first, complete = project_source.project_source_snapshot(tmp_path)
+        assert complete
+        _rewrite_with_same_stamp(path)
+        generation = 1
+        second, complete = project_source.project_source_snapshot(tmp_path)
+        assert complete
+        assert first[path].body[0].value.value == 1
+        assert second[path].body[0].value.value == 2
+
+
+def test_unavailable_directory_watch_rechecks_contents(tmp_path, monkeypatch):
+    path = _source(tmp_path, "module.py", "value = 1\n")
+    _freeze_change_time(monkeypatch)
+    monkeypatch.setattr(project_source, "_watch_writes", lambda root: None)
+    with python_ast_cache_session():
+        first, complete = project_source.project_source_snapshot(tmp_path)
+        assert complete
+        _rewrite_with_same_stamp(path)
+        second, complete = project_source.project_source_snapshot(tmp_path)
+        assert complete and second is not first
+        assert second[path].body[0].value.value == 2
+
+
+def test_write_notice_rechecks_bytes_without_walking_unchanged_tree(
+    tmp_path, monkeypatch
+):
+    path = _source(tmp_path, "pkg/module.py", "value = 1\n")
+    _freeze_change_time(monkeypatch)
+    inventory = project_source._snapshot_inventory
+    walks = []
+
+    def record_inventory(root):
+        walks.append(root)
+        return inventory(root)
+
+    monkeypatch.setattr(project_source, "_snapshot_inventory", record_inventory)
+    monkeypatch.setattr(project_source, "_watch_writes", lambda root: lambda: False)
+    with python_ast_cache_session():
+        first, complete = project_source.project_source_snapshot(tmp_path)
+        assert complete
+        again, complete = project_source.project_source_snapshot(tmp_path)
+        assert complete and again is first
+        assert walks == [tmp_path]
+        _rewrite_with_same_stamp(path)
+        after, complete = project_source.project_source_snapshot(tmp_path)
+        assert complete and after[path].body[0].value.value == 2
+        assert walks == [tmp_path] * 2
+
+
+def test_name_notice_discovers_new_file_with_restored_directory_stamp(
+    tmp_path, monkeypatch
+):
+    _source(tmp_path, "first.py", "value = 1\n")
+    _freeze_change_time(monkeypatch)
+    changed = False
+    monkeypatch.setattr(project_source, "_watch_names", lambda root: lambda: not changed)
+    monkeypatch.setattr(project_source, "_watch_writes", lambda root: lambda: True)
+    with python_ast_cache_session():
+        before, complete = project_source.project_source_snapshot(tmp_path)
+        assert complete and len(before) == 1
+        original = tmp_path.stat()
+        added = _source(tmp_path, "second.py", "value = 2\n")
+        os.utime(tmp_path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        changed = True
+        after, complete = project_source.project_source_snapshot(tmp_path)
+        assert complete and added in after
 
 
 def test_snapshot_reuses_inventory_in_session_and_detects_source_changes(

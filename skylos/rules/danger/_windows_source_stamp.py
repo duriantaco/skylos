@@ -2,10 +2,72 @@
 
 import ctypes
 import stat
+import weakref
+from functools import lru_cache
 
 _FILE_STAT_BASIC_BY_NAME_INFO = 3
 _UNIX_EPOCH_TICKS = 116_444_736_000_000_000
 _LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x800
+_WAIT_TIMEOUT = 258
+_FILE_NOTIFY_CHANGE_FILE_NAME = 0x01
+_FILE_NOTIFY_CHANGE_DIR_NAME = 0x02
+_FILE_NOTIFY_CHANGE_SIZE = 0x08
+_FILE_NOTIFY_CHANGE_LAST_WRITE = 0x10
+
+
+@lru_cache(maxsize=1)
+def _change_notifications():
+    try:
+        kernel = ctypes.WinDLL("kernel32.dll", winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
+        watch = kernel.FindFirstChangeNotificationW
+        rearm = kernel.FindNextChangeNotification
+        wait = kernel.WaitForSingleObject
+        close = kernel.FindCloseChangeNotification
+    except (AttributeError, OSError):
+        return None
+    watch.argtypes = (ctypes.c_wchar_p, ctypes.c_int, ctypes.c_uint32)
+    watch.restype = ctypes.c_void_p
+    rearm.argtypes = (ctypes.c_void_p,)
+    rearm.restype = ctypes.c_int
+    wait.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+    wait.restype = ctypes.c_uint32
+    close.argtypes = (ctypes.c_void_p,)
+    close.restype = ctypes.c_int
+    return watch, rearm, wait, close
+
+
+def watch_names(root):
+    return _watch(root, _FILE_NOTIFY_CHANGE_FILE_NAME | _FILE_NOTIFY_CHANGE_DIR_NAME)
+
+
+def watch_writes(root):
+    return _watch(root, _FILE_NOTIFY_CHANGE_SIZE | _FILE_NOTIFY_CHANGE_LAST_WRITE)
+
+
+def _watch(root, flags):
+    api = _change_notifications()
+    if api is None:
+        return None
+    watch, rearm, wait, close = api
+    handle = watch(str(root), True, flags)
+    if not handle or handle == ctypes.c_void_p(-1).value:
+        return None
+
+    active = True
+
+    def unchanged():
+        nonlocal active
+        if not active:
+            return False
+        state = wait(handle, 0)
+        if state == _WAIT_TIMEOUT:
+            return True
+        # Rearm before the caller rechecks the files so later writes stay visible.
+        active = state == 0 and bool(rearm(handle))
+        return False
+
+    weakref.finalize(unchanged, close, handle)
+    return unchanged
 
 
 class _FileStatBasicInformation(ctypes.Structure):

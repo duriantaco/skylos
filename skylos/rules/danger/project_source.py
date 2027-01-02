@@ -1,27 +1,35 @@
 """Bounded source snapshots used by proofs that require project context.
 
-An incomplete snapshot never supplies a safety proof. The cache is keyed by
-the complete file inventory and file metadata, including ctime, so additions,
-removals and same-size rewrites invalidate it. Returned trees are read-only.
+An incomplete snapshot never supplies a safety proof. A scan can reuse its
+validated inventory. Across scans, reuse parsed trees only for identical
+source bytes and paths. Returned trees are read-only.
 """
 
 from __future__ import annotations
 
 import ast
-from dataclasses import dataclass
-from functools import lru_cache
 import os
-from pathlib import Path
 import stat
 import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
 
-from skylos.analysis.ast_cache import run_memo
+from skylos.analysis.ast_cache import in_python_ast_cache_session, run_memo
 
 from .danger_fs.closed_world import _SKIP_DIRS
 
 _WINDOWS_CHANGE_TIME = os.name == "nt" and sys.version_info >= (3, 12)
 if _WINDOWS_CHANGE_TIME:
     from ._windows_source_stamp import matches_file_stamp
+
+if os.name == "nt":
+    from ._windows_source_stamp import watch_names as _watch_names
+    from ._windows_source_stamp import watch_writes as _watch_writes
+else:
+    _watch_names = None
+    _watch_writes = None
 
 _MAX_FILES = 2048
 _MAX_FILE_BYTES = 2_000_000
@@ -58,6 +66,9 @@ class _Snapshot:
     trees: dict[Path, ast.AST]
     complete: bool
     stamps: tuple[tuple[str, tuple[int, ...]], ...]
+    files: tuple[tuple[str, tuple[int, ...]], ...]
+    names_unchanged: Callable[[], bool] | None
+    writes_unchanged: Callable[[], bool] | None
 
     def is_current(self) -> bool:
         for path, stamp in self.stamps:
@@ -76,15 +87,13 @@ class _Snapshot:
         return True
 
 
-@lru_cache(maxsize=16)
 def _parse_snapshot(root, inventory, limits):
     max_file_bytes, max_nodes = limits
     try:
         base = Path(root).resolve()
     except (OSError, RuntimeError, ValueError):
         return {}, False
-    trees = {}
-    count = 0
+    sources = []
     for relative, metadata in inventory:
         try:
             member = Path(relative)
@@ -117,6 +126,20 @@ def _parse_snapshot(root, inventory, limits):
                         return {}, False
             finally:
                 os.close(fd)
+            sources.append((path, source))
+        except (OSError, ValueError, RecursionError, RuntimeError):
+            return {}, False
+    return _parse_sources(tuple(sources), max_nodes)
+
+
+@lru_cache(maxsize=16)
+def _parse_sources(sources, max_nodes):
+    # Distinct writes can share even the filesystem change timestamp. A
+    # cache hit must still return the same dict for unchanged import proofs.
+    trees = {}
+    count = 0
+    for path, source in sources:
+        try:
             tree = ast.parse(source, filename=str(path))
         except (OSError, SyntaxError, ValueError, RecursionError, RuntimeError):
             return {}, False
@@ -180,6 +203,12 @@ def _snapshot_inventory(root: Path):
 
 
 def _build_project_source_snapshot(root: Path):
+    names = writes = None
+    if in_python_ast_cache_session():
+        if _watch_names is not None:
+            names = _watch_names(root)
+        if _watch_writes is not None:
+            writes = _watch_writes(root)
     inventory = _snapshot_inventory(root)
     if inventory is None:
         return None
@@ -195,10 +224,33 @@ def _build_project_source_snapshot(root: Path):
     stamps = tuple(
         (str(root / relative), stamp) for relative, stamp in (*directories, *files)
     )
-    result = _Snapshot(root, trees, complete, stamps)
+    result = _Snapshot(root, trees, complete, stamps, files, names, writes)
     if result.is_current():
         return result
     return None
+
+
+def _can_reuse(snapshot):
+    if not isinstance(snapshot, _Snapshot):
+        return False
+    if _watch_names is not None and (
+        snapshot.names_unchanged is None or not snapshot.names_unchanged()
+    ):
+        return False
+    if not snapshot.is_current():
+        return False
+    if _watch_writes is None or (
+        snapshot.writes_unchanged is not None and snapshot.writes_unchanged()
+    ):
+        return True
+    # A last-write notification can arrive after we read the new bytes.
+    # Recheck the known files without rediscovering an unchanged directory tree.
+    if not snapshot.complete:
+        return False
+    trees, complete = _parse_snapshot(
+        str(snapshot.root), snapshot.files, (_MAX_FILE_BYTES, _MAX_NODES)
+    )
+    return complete and trees is snapshot.trees
 
 
 def project_source_snapshot(project_root):
@@ -218,7 +270,7 @@ def project_source_snapshot(project_root):
             _MAX_FILE_BYTES, _MAX_TOTAL_BYTES, _MAX_NODES,
         ),
         lambda: _build_project_source_snapshot(root),
-        is_current=lambda value: isinstance(value, _Snapshot) and value.is_current(),
+        is_current=_can_reuse,
     )
     if isinstance(snapshot, _Snapshot):
         return snapshot.trees, snapshot.complete
