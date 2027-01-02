@@ -1,27 +1,33 @@
 """Bounded source snapshots used by proofs that require project context.
 
-An incomplete snapshot never supplies a safety proof. The cache is keyed by
-the complete file inventory and file metadata, including ctime, so additions,
-removals and same-size rewrites invalidate it. Returned trees are read-only.
+An incomplete snapshot never supplies a safety proof. A scan can reuse its
+validated inventory. Across scans, reuse parsed trees only for identical
+source bytes and paths. Returned trees are read-only.
 """
 
 from __future__ import annotations
 
 import ast
-from dataclasses import dataclass
-from functools import lru_cache
 import os
-from pathlib import Path
 import stat
 import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
 
-from skylos.analysis.ast_cache import run_memo
+from skylos.analysis.ast_cache import in_python_ast_cache_session, run_memo
 
 from .danger_fs.closed_world import _SKIP_DIRS
 
 _WINDOWS_CHANGE_TIME = os.name == "nt" and sys.version_info >= (3, 12)
 if _WINDOWS_CHANGE_TIME:
     from ._windows_source_stamp import matches_file_stamp
+
+if os.name == "nt":
+    from ._windows_source_stamp import watch_directory as _watch_directory
+else:
+    _watch_directory = None
 
 _MAX_FILES = 2048
 _MAX_FILE_BYTES = 2_000_000
@@ -58,6 +64,7 @@ class _Snapshot:
     trees: dict[Path, ast.AST]
     complete: bool
     stamps: tuple[tuple[str, tuple[int, ...]], ...]
+    unchanged: Callable[[], bool] | None = None
 
     def is_current(self) -> bool:
         for path, stamp in self.stamps:
@@ -76,15 +83,13 @@ class _Snapshot:
         return True
 
 
-@lru_cache(maxsize=16)
 def _parse_snapshot(root, inventory, limits):
     max_file_bytes, max_nodes = limits
     try:
         base = Path(root).resolve()
     except (OSError, RuntimeError, ValueError):
         return {}, False
-    trees = {}
-    count = 0
+    sources = []
     for relative, metadata in inventory:
         try:
             member = Path(relative)
@@ -117,6 +122,20 @@ def _parse_snapshot(root, inventory, limits):
                         return {}, False
             finally:
                 os.close(fd)
+            sources.append((path, source))
+        except (OSError, ValueError, RecursionError, RuntimeError):
+            return {}, False
+    return _parse_sources(tuple(sources), max_nodes)
+
+
+@lru_cache(maxsize=16)
+def _parse_sources(sources, max_nodes):
+    # Distinct writes can share even the filesystem change timestamp. A
+    # cache hit must still return the same dict for unchanged import proofs.
+    trees = {}
+    count = 0
+    for path, source in sources:
+        try:
             tree = ast.parse(source, filename=str(path))
         except (OSError, SyntaxError, ValueError, RecursionError, RuntimeError):
             return {}, False
@@ -180,6 +199,9 @@ def _snapshot_inventory(root: Path):
 
 
 def _build_project_source_snapshot(root: Path):
+    unchanged = None
+    if _watch_directory is not None and in_python_ast_cache_session():
+        unchanged = _watch_directory(root)
     inventory = _snapshot_inventory(root)
     if inventory is None:
         return None
@@ -195,10 +217,21 @@ def _build_project_source_snapshot(root: Path):
     stamps = tuple(
         (str(root / relative), stamp) for relative, stamp in (*directories, *files)
     )
-    result = _Snapshot(root, trees, complete, stamps)
+    result = _Snapshot(root, trees, complete, stamps, unchanged)
     if result.is_current():
         return result
     return None
+
+
+def _can_reuse(snapshot):
+    if not isinstance(snapshot, _Snapshot):
+        return False
+    # Without a working notification handle, validate the bytes again.
+    if _watch_directory is not None and (
+        snapshot.unchanged is None or not snapshot.unchanged()
+    ):
+        return False
+    return snapshot.is_current()
 
 
 def project_source_snapshot(project_root):
@@ -218,7 +251,7 @@ def project_source_snapshot(project_root):
             _MAX_FILE_BYTES, _MAX_TOTAL_BYTES, _MAX_NODES,
         ),
         lambda: _build_project_source_snapshot(root),
-        is_current=lambda value: isinstance(value, _Snapshot) and value.is_current(),
+        is_current=_can_reuse,
     )
     if isinstance(snapshot, _Snapshot):
         return snapshot.trees, snapshot.complete
