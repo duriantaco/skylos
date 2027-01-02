@@ -71,6 +71,18 @@ from pathlib import Path
 
 def main():
     from {probe_module} import dump_completed, scan_started
+    if os.environ.get("SCAN_PROBE_AST"):
+        import ast
+        from multiprocessing.reduction import ForkingPickler
+
+        current = ast.parse("x = arg")
+        current.body[0].parent = current
+        current.body[0].value.ctx.parent = ast.parse("other_file = 1")
+        current.body[0].value.ctx.note = "retained"
+        restored = ForkingPickler.loads(ForkingPickler.dumps(current))
+        assert restored.body[0].parent is restored
+        assert restored.body[0].value.ctx.note == "retained"
+        assert not hasattr(restored.body[0].value.ctx, "parent")
     scan_started.set()
     if not dump_completed.wait(timeout=5):
         raise RuntimeError("Python diagnostics thread did not dump its stack")
@@ -220,6 +232,15 @@ raise RuntimeError("untrusted checkout import")
         check=False,
     )
     return result, env
+
+
+def test_pr_scan_with_older_base_keeps_ast_results_file_local(
+    tmp_path, installed_scanner, monkeypatch
+):
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.setenv("SCAN_PROBE_AST", "1")
+    result, _ = _run_scan(tmp_path, installed_scanner, diff="a" * 40)
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize("status", [0, 1, 2, 124, 137, 139])

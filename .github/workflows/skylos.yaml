@@ -144,8 +144,22 @@ jobs:
           # A Python diagnostics thread holds the GIL while dumping frames,
           # avoiding the native watchdog's race with live frame teardown.
           SKYLOS=(timeout --verbose --signal=INT --kill-after=30s 50m .venv/bin/python -I -c '
-          import faulthandler, sys, threading, time, traceback
+          import faulthandler, os, sys, threading, time, traceback
           faulthandler.enable()
+          # PRs use the base scanner. Older bases send entire unrelated modules
+          # through parent links on shared parser tokens. Linux Python 3.11
+          # workers inherit this transport rule without importing PR code.
+          if os.environ.get("GITHUB_EVENT_NAME") == "pull_request":
+              import ast
+              from multiprocessing.reduction import ForkingPickler
+              def reduce_token(token):
+                  state = vars(token).copy()
+                  state.pop("parent", None)
+                  return type(token), (), state
+              tokens = (ast.expr_context, ast.operator, ast.unaryop, ast.boolop, ast.cmpop)
+              for cls in vars(ast).values():
+                  if isinstance(cls, type) and issubclass(cls, tokens):
+                      ForkingPickler.register(cls, reduce_token)
           main_thread = threading.main_thread().ident
           def report_progress():
               while True:

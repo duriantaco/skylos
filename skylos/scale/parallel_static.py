@@ -282,8 +282,27 @@ def _run_pool_in_safe_env(
     return results, broken, timed_out, untouched
 
 
+def _reduce_ast_token(token):
+    # ast.parse shares operators and contexts across modules. A parent set by
+    # an earlier pass would pull that whole module into every later result.
+    state = vars(token).copy()
+    state.pop("parent", None)
+    return type(token), (), state
+
+
+def _register_worker_ast_tokens():
+    import ast
+    from multiprocessing.reduction import ForkingPickler
+
+    tokens = (ast.expr_context, ast.operator, ast.unaryop, ast.boolop, ast.cmpop)
+    for cls in vars(ast).values():
+        if isinstance(cls, type) and issubclass(cls, tokens):
+            ForkingPickler.register(cls, _reduce_ast_token)
+
+
 def _ignore_sigint():
     """Workers leave Ctrl-C to the parent, which stops them without tracebacks."""
+    _register_worker_ast_tokens()
     # A fork can inherit an enclosing serial scan's cache. Holding a separate
     # project index in every pool worker exceeds the large-scan memory budget.
     security_units.set(None)
